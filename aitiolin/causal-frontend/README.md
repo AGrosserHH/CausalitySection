@@ -60,7 +60,7 @@ Notes:
 - The **Reset** button clears graph + analysis outputs but keeps uploaded dataset variables available.
 - Shift-drag performs box selection; Canvas Details shows selected node/edge metadata.
 - Node positions are included in save payloads and restored from backend graph details.
-- Graph Copilot requires `OPENAI_API_KEY` configured in `causalproject/.env` on the backend.
+- Graph Copilot requires an LLM endpoint configured in `causalproject/.env` on the backend: the OpenAI API or a local model server (see the app README).
 
 ## Debug Visibility
 

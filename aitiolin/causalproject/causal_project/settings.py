@@ -53,6 +53,10 @@ if not DEBUG and SECRET_KEY == INSECURE_DEV_SECRET_KEY:
 
 ALLOWED_HOSTS = env_list("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1")
 
+# Where the database, uploads and logs are kept. The project folder by default; the
+# container image points this at a mounted volume so the data outlives the container.
+DATA_DIR = Path(os.getenv("AITIOLIN_DATA_DIR", "").strip() or BASE_DIR)
+
 # Application definition
 
 INSTALLED_APPS = [
@@ -104,7 +108,7 @@ WSGI_APPLICATION = "causal_project.wsgi.application"
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
-        "NAME": BASE_DIR / "db.sqlite3",
+        "NAME": DATA_DIR / "db.sqlite3",
         # Wait for concurrent writers instead of failing with "database is locked"
         # (the frontend can fire overlapping saves from debounced refreshers).
         "OPTIONS": {"timeout": 20},
@@ -156,10 +160,21 @@ CORS_ALLOWED_ORIGINS = env_list("DJANGO_CORS_ALLOWED_ORIGINS", "http://localhost
 CSRF_TRUSTED_ORIGINS = env_list("DJANGO_CSRF_TRUSTED_ORIGINS", "http://localhost:5173")
 
 MEDIA_URL = '/media/'
-MEDIA_ROOT = os.path.join(BASE_DIR, 'media')
+MEDIA_ROOT = os.path.join(DATA_DIR, 'media')
 
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
-OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+# Optional LLM assistance. Any endpoint that speaks the OpenAI chat-completions protocol
+# works, including a model server on this machine (Ollama: http://localhost:11434/v1,
+# LM Studio: http://localhost:1234/v1), which keeps reviewed requests off the internet.
+OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
+OPENAI_BASE_URL = (os.getenv("OPENAI_BASE_URL", "").strip() or OPENAI_DEFAULT_BASE_URL).rstrip("/")
+# Only the OpenAI API itself needs a key; local model servers ignore it.
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+# No built-in model name: one differs per endpoint and a default goes stale.
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "").strip()
+try:
+    OPENAI_TIMEOUT_SECONDS = max(5.0, min(600.0, float(os.getenv("OPENAI_TIMEOUT_SECONDS", "30"))))
+except ValueError:
+    OPENAI_TIMEOUT_SECONDS = 30.0
 
 if not DEBUG:
     SECURE_BROWSER_XSS_FILTER = True
@@ -167,7 +182,7 @@ if not DEBUG:
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
 
-LOG_DIR = BASE_DIR / "logs"
+LOG_DIR = DATA_DIR / "logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 LOGGING = {

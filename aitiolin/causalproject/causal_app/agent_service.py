@@ -879,7 +879,8 @@ def suggest_causal_model(
         reasoning = " ".join(reasoning_sentences)
 
     processed = preprocess_data_frame_for_causal(data_frame)
-    verified_edges = verify_proposed_edges(processed, proposed_edges)
+    # The verifier encodes the frame itself; the frame as loaded lets it report real coverage.
+    verified_edges = verify_proposed_edges(data_frame, proposed_edges)
     variable_names = [str(name) for name in data_frame.columns]
     hypotheses = derive_graph_hypotheses(variable_names, verified_edges)
 

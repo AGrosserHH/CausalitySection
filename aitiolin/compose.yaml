@@ -1,0 +1,63 @@
+# One-command local start:
+#
+#   docker compose up --build
+#
+# then open http://localhost:8080. The app listens on this computer only.
+# Optional settings (LLM endpoint, port) go in a .env file next to this one; see the README.
+name: aitiolin
+
+# The API server and the hourly clean-up run the same image. Each service builds it
+# under its own name; the second build is served from the first one's cache.
+x-backend: &backend
+  build:
+    context: .
+    dockerfile: docker/backend.Dockerfile
+  environment:
+    DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,backend
+    OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    OPENAI_MODEL: ${OPENAI_MODEL:-}
+    OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+    OPENAI_TIMEOUT_SECONDS: ${OPENAI_TIMEOUT_SECONDS:-30}
+    WORKSPACE_RETENTION_HOURS: ${WORKSPACE_RETENTION_HOURS:-24}
+  volumes:
+    - aitiolin-data:/data
+  # Lets OPENAI_BASE_URL=http://host.docker.internal:11434/v1 reach a model server
+  # on this computer; Docker Desktop provides the name, Linux needs this line.
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+
+services:
+  backend:
+    <<: *backend
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/', timeout=5)"]
+      interval: 10s
+      timeout: 6s
+      retries: 12
+      start_period: 40s
+
+  # Removes expired sessions and their files once an hour.
+  purge:
+    <<: *backend
+    command: ["purge"]
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: .
+      dockerfile: docker/frontend.Dockerfile
+    ports:
+      - "127.0.0.1:${AITIOLIN_PORT:-8080}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--spider", "http://127.0.0.1/"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+volumes:
+  aitiolin-data:

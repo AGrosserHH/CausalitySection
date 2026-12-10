@@ -4,6 +4,7 @@
       <h2 id="privacy-review-title">Review what will be sent</h2>
       <p>{{ workspaceState.review.policy }}</p>
       <p><strong>Destination:</strong> {{ workspaceState.review.provider }} · Model: {{ workspaceState.review.payload?.model }}</p>
+      <p v-if="workspaceState.review.endpoint"><strong>Address:</strong> <code>{{ workspaceState.review.endpoint }}</code></p>
       <pre tabindex="0" aria-label="Exact outgoing request">{{ JSON.stringify(workspaceState.review.payload, null, 2) }}</pre>
       <p>{{ workspaceState.review.provider_notice }}</p>
       <p>Approval is for this payload only and expires after two minutes. Closing this dialog sends nothing.</p>

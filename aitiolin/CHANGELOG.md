@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.2.0-prototype.1 — 2026-11-30
+
+This version also contains the dated entries below, back to `0.1.0-prototype.1`.
+
+- Fix the Graph Copilot's data check. The AI-draft route checked proposed edges against the upload
+  as loaded, where categories and yes/no values are text. Such columns counted as unobserved, so the
+  coverage check rejected every edge that touched one and the edge was shown as a conflict: on the
+  Churn sample, all edges into `Churn`. The verifier now encodes text columns itself, the way the
+  estimators do, and measures coverage on the data as supplied, counting blank cells as missing.
+  Copilot confidence, status and recommended action change for data with text columns. The
+  Causality Agent's coverage figures now reflect real missing values instead of always being 100%.
+- LLM assistance works with any endpoint that speaks the OpenAI chat-completions protocol, set with
+  `OPENAI_BASE_URL`. A model server on the same machine (Ollama, LM Studio) needs no key and keeps
+  reviewed requests off the internet. The privacy panel and the review dialog name the destination
+  and its address; credentials embedded in a URL are never shown. `store=false` is sent to the
+  OpenAI API only. Replies with text or a code fence around the JSON are accepted.
+  `OPENAI_TIMEOUT_SECONDS` raises the 30-second limit for slow local models.
+- **Breaking:** `OPENAI_MODEL` no longer defaults to `gpt-4o-mini`. LLM assistance is unavailable
+  until a model is named; installations that set only `OPENAI_API_KEY` must add `OPENAI_MODEL`.
+- One-command start with Docker: `docker compose up --build`, then `http://localhost:8080`. The
+  backend runs behind gunicorn as a non-root user, the built frontend behind nginx, published on
+  `127.0.0.1` only. Data lives in a volume, a secret key is generated on first start, and a second
+  container removes expired sessions hourly. `AITIOLIN_DATA_DIR` sets where the database, uploads
+  and logs are kept. CI builds the images, starts the stack and smoke-tests it.
+
 ## Time-series windows, safer defaults and documentation fixes — 2026-11-15
 
 - Fix time-series windows. Rows were sorted by entity and then cut by position, so with more than

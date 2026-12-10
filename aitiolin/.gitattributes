@@ -1,0 +1,4 @@
+# Files copied into Linux containers keep LF line endings on every platform.
+docker/** text eol=lf
+compose.yaml text eol=lf
+.dockerignore text eol=lf

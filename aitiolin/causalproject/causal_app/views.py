@@ -1,10 +1,9 @@
-from .workspace.llm import ConsentRequired
+from .workspace.llm import ConsentRequired, llm_configured, llm_problem
 import logging
 import os
 
 import networkx as nx
 import pandas as pd
-from django.conf import settings
 from django.db import transaction
 from rest_framework.decorators import api_view, parser_classes
 from rest_framework.parsers import FormParser, MultiPartParser
@@ -424,11 +423,8 @@ def openai_suggest_edges(request):
     if not serializer.is_valid():
         return Response({"error": _first_error(serializer.errors)}, status=400)
 
-    if not settings.OPENAI_API_KEY:
-        return Response(
-            {"error": "OPENAI_API_KEY is not configured on the server."},
-            status=400,
-        )
+    if llm_problem():
+        return Response({"error": llm_problem()}, status=400)
 
     variables = serializer.validated_data["variables"]
     context = serializer.validated_data.get("context", "")
@@ -443,8 +439,8 @@ def openai_suggest_edges(request):
     except ConsentRequired:
         raise
     except Exception as exc:
-        logger.exception("OpenAI edge suggestion failed")
-        return Response({"error": f"OpenAI request failed: {exc}"}, status=502)
+        logger.exception("LLM edge suggestion failed")
+        return Response({"error": f"LLM request failed: {exc}"}, status=502)
 
     response_serializer = OpenAISuggestEdgesResponseSerializer(data={"edges": edges})
     response_serializer.is_valid(raise_exception=True)
@@ -457,8 +453,8 @@ def openai_draft_graph(request):
     if not serializer.is_valid():
         return Response({"error": _first_error(serializer.errors)}, status=400)
 
-    if not settings.OPENAI_API_KEY:
-        return Response({"error": "OPENAI_API_KEY is not configured on the server."}, status=400)
+    if llm_problem():
+        return Response({"error": llm_problem()}, status=400)
 
     graph_id = serializer.validated_data["graph_id"]
     context = serializer.validated_data.get("context", "")
@@ -506,8 +502,8 @@ def openai_draft_graph(request):
     except ConsentRequired:
         raise
     except Exception as exc:
-        logger.exception("OpenAI draft graph failed")
-        return Response({"error": f"OpenAI draft failed: {exc}"}, status=502)
+        logger.exception("LLM draft graph failed")
+        return Response({"error": f"LLM draft failed: {exc}"}, status=502)
 
     response_payload = {
         "edges": verified_edges,
@@ -1213,7 +1209,7 @@ def agent_suggest_model(request):
 
     llm_suggestion = None
     llm_error = ""
-    if settings.OPENAI_API_KEY and request.headers.get("X-Aitiolin-LLM-Mode", "off") == "review":
+    if llm_configured() and request.headers.get("X-Aitiolin-LLM-Mode", "off") == "review":
         try:
             profile = profile_data_frame(data_frame)
             llm_suggestion = suggest_model_with_openai(

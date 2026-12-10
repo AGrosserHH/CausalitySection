@@ -3,11 +3,19 @@
 Every API test patches estimate_effect, so without this module nothing executes its body.
 No database is needed.
 """
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 from django.test import SimpleTestCase
 
-from .services import analyze_time_series_graph, build_dot_graph, estimate_effect
+from .services import (
+    analyze_time_series_graph,
+    build_dot_graph,
+    estimate_effect,
+    preprocess_data_frame_for_causal,
+    verify_proposed_edges,
+)
 
 
 class LegacyEstimateEffectTests(SimpleTestCase):
@@ -109,3 +117,38 @@ class TimeSeriesWindowTests(SimpleTestCase):
         self.assertEqual(result["requested_window_count"], 4)
         windows = next(d for d in result["diagnostics"] if d["label"] == "Windows")
         self.assertEqual(windows["status"], "watch")
+
+
+class EdgeVerifierTextColumnTests(SimpleTestCase):
+    """The verifier must work on an upload as loaded, where categories and yes/no are text."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # The bundled Telco sample: Contract and Churn are text, TotalCharges is text with blanks.
+        cls.churn = pd.read_csv(Path(__file__).resolve().parents[2] / "Churn.csv")
+
+    @staticmethod
+    def checks(frame, source, target):
+        edge = verify_proposed_edges(frame, [{"source": source, "target": target, "reason": "test"}])[0]
+        return edge, {item["name"]: item for item in edge["verifier_breakdown"]}
+
+    def test_text_columns_are_checked_not_rejected(self):
+        edge, checks = self.checks(self.churn, "Contract", "Churn")
+        self.assertEqual(checks["pair_coverage"]["score"], 1.0)
+        self.assertEqual(checks["pair_coverage"]["status"], "supported")
+        self.assertGreater(checks["marginal_correlation"]["score"], 0.3)
+        self.assertIsNotNone(checks["partial_correlation"]["score"])
+        self.assertEqual(edge["verification_status"], "supported")
+
+    def test_a_raw_frame_scores_like_an_encoded_one(self):
+        _, raw = self.checks(self.churn, "tenure", "Churn")
+        _, encoded = self.checks(preprocess_data_frame_for_causal(self.churn), "tenure", "Churn")
+        for name in ("marginal_correlation", "partial_correlation"):
+            self.assertAlmostEqual(raw[name]["score"], encoded[name]["score"])
+
+    def test_coverage_counts_blank_text_as_missing(self):
+        blanks = int((self.churn["TotalCharges"].astype(str).str.strip() == "").sum())
+        self.assertGreater(blanks, 0)
+        _, checks = self.checks(self.churn, "TotalCharges", "Churn")
+        self.assertAlmostEqual(checks["pair_coverage"]["score"], 1 - blanks / len(self.churn))

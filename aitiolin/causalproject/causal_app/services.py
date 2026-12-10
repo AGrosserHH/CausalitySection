@@ -354,16 +354,27 @@ def _safe_numeric_correlation(data_frame: pd.DataFrame, source: str, target: str
     return float(abs(corr))
 
 
+_MISSING_TEXT_TOKENS = {"", "nan", "none", "null"}
+
+
+def _observed_mask(series: pd.Series) -> pd.Series:
+    """True where a cell holds a value. Text counts as observed; blanks and null words do not."""
+    if pd.api.types.is_numeric_dtype(series) or pd.api.types.is_bool_dtype(series):
+        return series.notna()
+    text = series.astype("string").str.strip().str.lower()
+    return text.notna() & ~text.isin(_MISSING_TEXT_TOKENS)
+
+
 def _safe_pair_coverage(data_frame: pd.DataFrame, source: str, target: str) -> float | None:
     if source not in data_frame.columns or target not in data_frame.columns or data_frame.empty:
         return None
 
     try:
-        pair = data_frame[[source, target]].apply(pd.to_numeric, errors="coerce")
+        observed = _observed_mask(data_frame[source]) & _observed_mask(data_frame[target])
     except Exception:
         return None
 
-    return float(pair.notna().all(axis=1).mean())
+    return float(observed.mean())
 
 
 def _safe_partial_correlation(data_frame: pd.DataFrame, source: str, target: str) -> float | None:
@@ -438,6 +449,12 @@ def verify_proposed_edges(
     verified_edges: list[dict] = []
     temporal_hints = temporal_hints or {}
 
+    # The association checks need numbers. Encode text columns here, the way the
+    # estimators do, so no caller can hand over a raw upload and have every edge
+    # that touches a text column rejected. Coverage is measured on the data as
+    # supplied, before encoding fills in missing values.
+    encoded_frame = preprocess_data_frame_for_causal(data_frame)
+
     for item in proposed_edges:
         source = str(item.get("source", "")).strip()
         target = str(item.get("target", "")).strip()
@@ -464,7 +481,7 @@ def verify_proposed_edges(
             }
         ]
 
-        support_score = _safe_numeric_correlation(data_frame, source, target)
+        support_score = _safe_numeric_correlation(encoded_frame, source, target)
         support_status = _strength_to_status(support_score, strong_threshold=0.2, weak_threshold=0.1)
         verifier_breakdown.append(
             {
@@ -487,7 +504,7 @@ def verify_proposed_edges(
             }
         )
 
-        partial_score = _safe_partial_correlation(data_frame, source, target)
+        partial_score = _safe_partial_correlation(encoded_frame, source, target)
         partial_status = _strength_to_status(partial_score, strong_threshold=0.12, weak_threshold=0.05)
         verifier_breakdown.append(
             {

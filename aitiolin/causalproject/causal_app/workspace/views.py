@@ -19,6 +19,7 @@ from rest_framework.parsers import MultiPartParser, FormParser
 from causal_app.models import CausalEdge, CausalGraph, Variable
 from .core import LIMITATIONS, contained_path, json_ready, make_bundle
 from .guard import reply, request_payload
+from .llm import llm_configured, llm_destination, llm_problem
 from .models import Artifact, GraphOwnership, RunRecord, Workspace
 from .service import WorkspaceError, delete_workspace, owned_graph, remember_file
 
@@ -143,7 +144,8 @@ def session_info(request):
         workspace.expires_at = min(timezone.now() + timedelta(hours=hours), maximum)
         workspace.save(update_fields=["expires_at"])
     return reply({"expires_at": workspace.expires_at.isoformat(),
-        "llm_available": bool(settings.OPENAI_API_KEY),
+        "llm_available": llm_configured(), "llm_problem": llm_problem(),
+        "llm_destination": llm_destination()["label"], "llm_model": settings.OPENAI_MODEL,
         "saved_graphs": workspace.graphs.count(), "saved_runs": workspace.runs.count(),
         "data_flow": {
             "browser": "The session bearer token is held in this tab's sessionStorage. The graph and visible results are in browser memory; saved graph state is stored by the server.",

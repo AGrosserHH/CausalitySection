@@ -1,0 +1,17 @@
+# Keep secrets, local data and build output out of the images.
+**/.env
+**/.env.*
+!**/.env.example
+causalproject/db.sqlite3
+causalproject/media
+causalproject/logs
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/node_modules
+causal-frontend/dist
+**/.venv
+**/venv
+.git
+# Sample reports are documentation; the app only needs the CSV files.
+examples/**/*.pdf

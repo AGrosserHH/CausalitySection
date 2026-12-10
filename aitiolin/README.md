@@ -5,11 +5,49 @@ Full-stack causal graph builder with:
 - Django REST API (`causalproject/`)
 - Vue 3 + Vite frontend (`causal-frontend/`)
 
-Features: interactive graph canvas, AI-assisted edge drafting (OpenAI), statistical edge verification, identification analysis (admissibility checklist, backdoor paths, adjustment sets), robustness dashboard (estimator comparison, refutations, sensitivity), time-series causal analysis, and an optional **Causality Agent** that profiles the uploaded data, proposes a reviewable cleaning plan, and suggests a causal model (edges, treatment/outcome candidates, estimator).
+Features: interactive graph canvas, AI-assisted edge drafting (the OpenAI API or any compatible endpoint, including a model running on your own machine), statistical edge verification, identification analysis (admissibility checklist, backdoor paths, adjustment sets), robustness dashboard (estimator comparison, refutations, sensitivity), time-series causal analysis, and an optional **Causality Agent** that profiles the uploaded data, proposes a reviewable cleaning plan, and suggests a causal model (edges, treatment/outcome candidates, estimator).
 
 This is the canonical setup and operations runbook for the app. For repository-level overview, see `../README.md`.
 
+## Quick Start with Docker
+
+With [Docker Desktop](https://www.docker.com/products/docker-desktop/) (or Docker Engine with the
+Compose plugin) installed, one command builds and starts everything. Run it in this folder:
+
+```bash
+docker compose up --build
+```
+
+Then open `http://localhost:8080` and choose **Try a sample**. No Python, Node.js or LLM key is
+needed. The first build downloads the scientific Python packages and takes several minutes; later
+starts take seconds. Stop with `Ctrl+C`, or `docker compose down` from another terminal.
+
+- **Local only.** The app is published on `127.0.0.1`, so other computers on your network cannot
+  reach it. This setup is for trying the prototype on your own machine, not for hosting it.
+- **Your data.** The database, uploads and logs live in the Docker volume `aitiolin-data` and survive
+  restarts. `docker compose down --volumes` deletes them. Expired sessions are removed hourly by the
+  `purge` container, so no scheduler is needed.
+- **Secret key.** A random `DJANGO_SECRET_KEY` is generated on first start and stored in that volume.
+- **Settings.** Optional values go in a file named `.env` next to `compose.yaml` (git-ignored):
+
+  ```
+  AITIOLIN_PORT=8080
+  # LLM assistance through a model server on this computer, for example Ollama:
+  OPENAI_BASE_URL=http://host.docker.internal:11434/v1
+  OPENAI_MODEL=<a model that server has loaded>
+  OPENAI_TIMEOUT_SECONDS=120
+  ```
+
+  Inside a container, `localhost` is the container itself; `host.docker.internal` is your computer.
+  For the OpenAI API, set `OPENAI_API_KEY` and `OPENAI_MODEL` instead. See [LLM endpoint](#llm-endpoint).
+
+The images are built from `docker/backend.Dockerfile` (Django behind gunicorn) and
+`docker/frontend.Dockerfile` (the built frontend behind nginx, which also proxies `/api`). The
+manual setup below is for development.
+
 ## Prerequisites
+
+For the manual setup:
 
 - Python 3.10+
 - Node.js 20+ (LTS recommended)
@@ -21,7 +59,7 @@ cd causalproject
 ..\..\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 copy .env.example .env
-# optional: edit .env and fill in OPENAI_API_KEY=sk-proj-...
+# optional: edit .env to enable LLM assistance (see "LLM endpoint" below)
 python manage.py migrate
 python manage.py runserver 127.0.0.1:8000
 ```
@@ -39,12 +77,33 @@ Configured in `causalproject/.env`:
 - `DJANGO_ALLOWED_HOSTS`
 - `DJANGO_CORS_ALLOWED_ORIGINS`
 - `DJANGO_CSRF_TRUSTED_ORIGINS`
-- `OPENAI_API_KEY` (optional, enables AI edge suggestions)
-- `OPENAI_MODEL` (optional, default: `gpt-4o-mini`)
+- `OPENAI_MODEL` (optional) - the model to ask; LLM assistance is unavailable until this is set. There is no built-in default
+- `OPENAI_API_KEY` (optional) - required for the OpenAI API only
+- `OPENAI_BASE_URL` (optional, default: `https://api.openai.com/v1`) - any OpenAI-compatible endpoint
+- `OPENAI_TIMEOUT_SECONDS` (optional, default: `30`, range 5-600) - raise it for slow local models
 - `WORKSPACE_RETENTION_HOURS` (optional, default: `24`) - workspace access lifetime
 - `WORKSPACE_MAX_UPLOAD_BYTES` (optional, default: `10485760`) - per-upload size cap
 - `WORKSPACE_MAX_GRAPHS` (optional, default: `10`) - graphs per workspace
 - `WORKSPACE_MAX_ACTIVE` (optional, default: `500`) - cap on unexpired sessions server-wide
+- `AITIOLIN_DATA_DIR` (optional, default: `causalproject/`) - where the database, `media/` and `logs/` are kept; the Docker image sets it to the `/data` volume
+
+### LLM endpoint
+
+LLM assistance (Graph Copilot drafts and the agent's model suggestion) is optional and stays off
+until it is both configured here and enabled in the app's privacy panel. Two ways to configure it:
+
+- **OpenAI API:** set `OPENAI_API_KEY` and `OPENAI_MODEL`.
+- **A model on your own machine:** run a server that speaks the OpenAI chat-completions protocol
+  and point `OPENAI_BASE_URL` at it, for example `http://localhost:11434/v1` for
+  [Ollama](https://ollama.com) or `http://localhost:1234/v1` for [LM Studio](https://lmstudio.ai).
+  Set `OPENAI_MODEL` to a model that server has loaded. No key is needed, and reviewed requests
+  do not leave your computer.
+
+The privacy panel shows where requests would go, and the review dialog repeats the destination and
+address before each one. A server on `localhost` is labelled as running on this machine; any other
+host is shown by name, without a claim about who operates it. The `store=false` option is sent to
+the OpenAI API only. Smaller local models propose weaker graphs and sometimes reply with text around
+the JSON, which is tolerated; a reply without valid JSON is reported as an error.
 
 ## Frontend Setup (Vue)
 
@@ -103,7 +162,7 @@ that session. See [Private prototype workspaces](#private-prototype-workspaces).
 | POST | `/api/agent/profile/` | Causality Agent: dataset profile (types, missingness, quality issues) |
 | POST | `/api/agent/suggest_cleaning/` | Causality Agent: rule-based, reviewable cleaning plan |
 | POST | `/api/agent/apply_cleaning/` | Causality Agent: apply accepted steps, persist a cleaned dataset copy |
-| POST | `/api/agent/suggest_model/` | Causality Agent: suggested causal model (edges + roles + estimator), LLM-assisted when `OPENAI_API_KEY` is set |
+| POST | `/api/agent/suggest_model/` | Causality Agent: suggested causal model (edges + roles + estimator), LLM-assisted when an [LLM endpoint](#llm-endpoint) is configured and enabled |
 | POST | `/api/agent/estimate_plan/` | Causality Agent: re-evaluate identifiability + recommended estimator against the currently saved canvas graph |
 | POST | `/api/agent/compare_models/` | Causality Agent: estimate the effect under competing DAG variants (canvas / minimal / confounder-stressed) and report a stability verdict |
 
@@ -192,7 +251,8 @@ purge free slots; existing sessions are unaffected.
 `VERSION` is the version source of truth; keep `causal-frontend/package.json`, its lockfile and
 `CHANGELOG.md` aligned. The workflow in `../.github/workflows/` checks exactly that, together with
 terminology and tracked runtime files, alongside the backend and frontend test
-suites. Pushing a tag that matches `VERSION`, for example `aitiolin-v0.1.0-prototype.1`, additionally
+suites and a Docker job that builds the images, starts the stack and loads a page and the sample
+list. Pushing a tag that matches `VERSION`, for example `aitiolin-v0.2.0-prototype.1`, additionally
 creates a **draft** prerelease carrying a source archive once those checks pass; nothing is
 published until it is edited and published on GitHub.
 
@@ -215,9 +275,9 @@ The **Causality Agent** panel in the main view is an opt-in, staged assistant. E
 
 1. **Profile data** - per-column types, missingness, cardinality, plus flagged issues (ID-like columns, constant columns, mixed numeric/text, duplicates, outliers, collinear pairs, datetime candidates).
 2. **Suggest cleaning plan** - rule-based steps derived from the profile (`drop_column`, `drop_duplicate_rows`, `coerce_numeric`, `normalize_datetime`, `cap_outliers`, `log_transform` for strongly right-skewed positive variables such as money or population - proposed for review, applied in place so the variable keeps its name and effects read as elasticities - and `impute_missing`). Each step shows a rationale; recommended steps are pre-ticked, everything can be unticked. Applying writes a cleaned CSV to `media/datasets/cleaned/` - the raw upload is kept. Once a cleaned copy exists, all analysis endpoints automatically use it. Dropping a column also removes its variable (and any edges touching it) from the graph.
-3. **Suggest causal model** - proposes edges (LLM-drafted when `OPENAI_API_KEY` is set, otherwise correlation heuristics with heuristic directions), verifies them statistically with the existing verifier stack, suggests treatment/outcome candidates, checks identifiability of the top pair (DoWhy), and recommends an estimator (propensity methods for binary treatments with confounders, weighting for large samples, regression otherwise). The non-rejected edges are drawn on the graph canvas immediately (status-colored), where they can be modified like any hand-drawn graph; "Review in Copilot" additionally opens per-edge evidence review and pre-fills treatment, outcome, and method in Controls.
+3. **Suggest causal model** - proposes edges (LLM-drafted when an LLM endpoint is configured and enabled, otherwise correlation heuristics with heuristic directions), verifies them statistically with the existing verifier stack, suggests treatment/outcome candidates, checks identifiability of the top pair (DoWhy), and recommends an estimator (propensity methods for binary treatments with confounders, weighting for large samples, regression otherwise). The non-rejected edges are drawn on the graph canvas immediately (status-colored), where they can be modified like any hand-drawn graph; "Review in Copilot" additionally opens per-edge evidence review and pre-fills treatment, outcome, and method in Controls.
 
-The agent works without an OpenAI key: profiling and cleaning are fully deterministic, and model suggestion falls back to statistical heuristics (marked as such in the panel).
+The agent works without any LLM: profiling and cleaning are fully deterministic, and model suggestion falls back to statistical heuristics (marked as such in the panel).
 
 Estimates always track the canvas: when the graph is edited (edges or nodes added/removed), the agent panel's identifiability check and estimator recommendation refresh automatically against the adapted graph (debounced, via `/api/agent/estimate_plan/`), and Graph Copilot drafts include the current canvas edges as LLM context. Run Inference, Identification, and the Robustness Dashboard persist the canvas graph before every run, so they always operate on the model as currently drawn.
 
@@ -238,7 +298,7 @@ Important behavior:
 - The `Reset` button clears canvas and analysis results, while keeping the uploaded dataset/variables loaded.
 - Node positions are persisted with the saved graph and restored on reload.
 - Multi-select is supported with box selection, and the Canvas Details panel shows the current selection state.
-- **Graph Copilot** requires `OPENAI_API_KEY` in `.env` and a dataset-linked graph. It calls `draft_graph` when a graph exists, otherwise falls back to `suggest_edges`.
+- **Graph Copilot** requires a configured [LLM endpoint](#llm-endpoint) and a dataset-linked graph. It calls `draft_graph` when a graph exists, otherwise falls back to `suggest_edges`.
 - The Copilot panel shows per-edge confidence, verifier breakdown (LLM prior, marginal/partial correlation, pair coverage, temporal precedence), and a recommended action (accept / review / reject).
 - The Identification panel shows DAG cycle status, admissibility checklist, adjustment sets, IV/frontdoor candidates, open/blocked backdoor paths, and sample/variation diagnostics.
 - The Robustness Dashboard shows estimator comparison, refuter results (placebo treatment, dummy outcome, random common cause, data subsample), linear sensitivity sweep, and an overall robustness score.
@@ -282,7 +342,7 @@ This reduces failures from mixed column types and missing values during causal e
 ## Troubleshooting
 
 - `POST /api/openai/draft_graph/ 400`:
-	- Confirm `OPENAI_API_KEY` is set in `causalproject/.env` and the backend was restarted after editing.
+	- Confirm the [LLM endpoint](#llm-endpoint) is configured in `causalproject/.env` (`OPENAI_MODEL`, plus `OPENAI_API_KEY` or a local `OPENAI_BASE_URL`) and the backend was restarted after editing.
 	- Confirm a CSV has been uploaded (the graph must have a linked data file).
 	- Confirm at least two variables are present in the graph.
 	- Check the response body: `{"error": "..."}` will identify the exact failure.

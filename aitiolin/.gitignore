@@ -16,3 +16,6 @@ causalproject/logs/
 # Frontend
 causal-frontend/node_modules/
 causal-frontend/dist/
+
+# The aitiolin.io pages live outside this repository; never commit them here
+website/

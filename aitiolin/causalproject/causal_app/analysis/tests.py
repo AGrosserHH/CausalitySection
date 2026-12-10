@@ -12,7 +12,7 @@ from causal_app.workspace.models import RunRecord
 class AnalysisApiTests(TestCase):
     def setUp(self):
         self.media=tempfile.mkdtemp(prefix='aitiolin-analysis-')
-        self.override=override_settings(MEDIA_ROOT=self.media,OPENAI_API_KEY='')
+        self.override=override_settings(MEDIA_ROOT=self.media,OPENAI_API_KEY='',OPENAI_BASE_URL='https://api.openai.com/v1')
         self.override.enable();self.addCleanup(self.override.disable);self.addCleanup(shutil.rmtree,self.media,True)
         self.client=APIClient();self.client.credentials(HTTP_X_AITIOLIN_SESSION='ef'*32,HTTP_X_AITIOLIN_SEED='42')
         r=self.client.post('/api/analysis/examples/randomized/load/',{},format='json');self.assertEqual(r.status_code,200,r.content);self.loaded=r.json();self.graph_id=self.loaded['graph_id']

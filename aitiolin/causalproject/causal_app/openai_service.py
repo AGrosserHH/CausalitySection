@@ -1,4 +1,4 @@
-from .workspace.llm import reviewed_completion
+from .workspace.llm import llm_problem, reviewed_completion
 import json
 from collections.abc import Sequence
 
@@ -42,11 +42,43 @@ def _normalize_variables(variables: Sequence[str]) -> list[str]:
     return normalized
 
 
+def _load_json_object(content: str) -> dict:
+    """Parse the model's reply. Local models often wrap the JSON in a code fence or a sentence."""
+    text = content.strip()
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        start, end = text.find("{"), text.rfind("}")
+        if start == -1 or end <= start:
+            raise ValueError("The LLM reply was not JSON.") from None
+        try:
+            payload = json.loads(text[start:end + 1])
+        except json.JSONDecodeError:
+            raise ValueError("The LLM reply was not valid JSON.") from None
+    if not isinstance(payload, dict):
+        raise ValueError("The LLM reply was not a JSON object.")
+    return payload
+
+
+def _client():
+    """A client for the configured endpoint: the OpenAI API or any server speaking its protocol."""
+    problem = llm_problem()
+    if problem:
+        raise ValueError(problem)
+    try:
+        from openai import OpenAI
+    except ImportError as exc:
+        raise ImportError("OpenAI package is not installed.") from exc
+    # Local model servers ignore the key, but the client refuses an empty one.
+    return OpenAI(api_key=settings.OPENAI_API_KEY or "not-needed", base_url=settings.OPENAI_BASE_URL,
+                  timeout=settings.OPENAI_TIMEOUT_SECONDS, max_retries=0)
+
+
 def _parse_edges(content: str, valid_variables: set[str], max_edges: int) -> list[dict]:
-    payload = json.loads(content)
+    payload = _load_json_object(content)
     raw_edges = payload.get("edges", [])
     if not isinstance(raw_edges, list):
-        raise ValueError("OpenAI response did not contain an 'edges' list.")
+        raise ValueError("The LLM reply did not contain an 'edges' list.")
 
     suggestions: list[dict] = []
     dedupe: set[tuple[str, str, bool]] = set()
@@ -86,19 +118,11 @@ def _parse_edges(content: str, valid_variables: set[str], max_edges: int) -> lis
 
 
 def suggest_edges_with_openai(variables: Sequence[str], context: str = "", max_edges: int = 10) -> list[dict]:
-    if not settings.OPENAI_API_KEY:
-        raise ValueError("OPENAI_API_KEY is not configured.")
-
     clean_variables = _normalize_variables(variables)
     if len(clean_variables) < 2:
         raise ValueError("At least two variables are required.")
 
-    try:
-        from openai import OpenAI
-    except ImportError as exc:
-        raise ImportError("OpenAI package is not installed.") from exc
-
-    client = OpenAI(api_key=settings.OPENAI_API_KEY, base_url="https://api.openai.com/v1", timeout=30.0, max_retries=0)
+    client = _client()
 
     user_prompt = (
         "Variables:\n"
@@ -129,19 +153,11 @@ def suggest_model_with_openai(
     max_edges: int = 12,
 ) -> dict:
     """Ask the LLM for a full model suggestion: edges plus treatment/outcome roles."""
-    if not settings.OPENAI_API_KEY:
-        raise ValueError("OPENAI_API_KEY is not configured.")
-
     clean_variables = _normalize_variables(variables)
     if len(clean_variables) < 2:
         raise ValueError("At least two variables are required.")
 
-    try:
-        from openai import OpenAI
-    except ImportError as exc:
-        raise ImportError("OpenAI package is not installed.") from exc
-
-    client = OpenAI(api_key=settings.OPENAI_API_KEY, base_url="https://api.openai.com/v1", timeout=30.0, max_retries=0)
+    client = _client()
 
     user_prompt = (
         "Variables:\n"
@@ -167,7 +183,7 @@ def suggest_model_with_openai(
     valid_variables = set(clean_variables)
     edges = _parse_edges(content, valid_variables, max_edges)
 
-    payload = json.loads(content)
+    payload = _load_json_object(content)
 
     def _clean_name_list(key: str) -> list[str]:
         raw = payload.get(key, [])

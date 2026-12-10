@@ -30,7 +30,8 @@ from .runtime import seeded
 class WorkspaceApiTests(TestCase):
     def setUp(self):
         self.media = tempfile.mkdtemp(prefix="aitiolin-workspace-test-")
-        self.override = override_settings(MEDIA_ROOT=self.media, OPENAI_API_KEY="",
+        self.override = override_settings(MEDIA_ROOT=self.media, OPENAI_API_KEY="", OPENAI_MODEL="",
+            OPENAI_BASE_URL="https://api.openai.com/v1",
             STORAGES={"default": {"BACKEND": "causal_app.workspace.storage.PrivateStorage"},
                       "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"}})
         self.override.enable()
@@ -242,6 +243,62 @@ class WorkspaceApiTests(TestCase):
             self.assertEqual(first.post("/api/openai/suggest_edges/", {**payload, "context": "Changed"}, format="json",
                 HTTP_X_AITIOLIN_LLM_APPROVAL=token).status_code, 409)
             provider.return_value.chat.completions.create.assert_not_called()
+
+    @override_settings(OPENAI_BASE_URL="http://localhost:11434/v1", OPENAI_MODEL="local-model")
+    def test_local_model_server_needs_no_key_and_is_named_in_the_review(self):
+        session = self.client.get("/api/workspace/session/").json()
+        self.assertTrue(session["llm_available"])
+        self.assertEqual(session["llm_destination"], "Model server on this machine (localhost:11434)")
+        self.assertEqual(session["llm_model"], "local-model")
+        payload = {"variables": ["T", "Y"]}
+        reviewed_client = self.new_client("ab" * 32, "review")
+        with patch("openai.OpenAI") as provider:
+            provider.return_value.chat.completions.create.return_value = SimpleNamespace(choices=[
+                SimpleNamespace(message=SimpleNamespace(
+                    content='Here you go:\n```json\n{"edges":[{"source":"T","target":"Y","reason":"hypothesis"}]}\n```'))])
+            preview = reviewed_client.post("/api/openai/suggest_edges/", payload, format="json").json()["review"]
+            self.assertEqual(preview["provider"], session["llm_destination"])
+            self.assertEqual(preview["endpoint"], "http://localhost:11434/v1")
+            self.assertEqual(preview["destination_kind"], "this_machine")
+            self.assertIn("not to an outside provider", preview["provider_notice"])
+            # store is an OpenAI API option; another server may reject a field it does not know.
+            self.assertNotIn("store", preview["payload"])
+            approved = reviewed_client.post("/api/openai/suggest_edges/", payload, format="json",
+                HTTP_X_AITIOLIN_LLM_APPROVAL=preview["approval_token"])
+            self.assertEqual(approved.status_code, 200, getattr(approved, "data", None))
+            # The reply was wrapped in prose and a code fence, as local models often do.
+            self.assertEqual([(e["source"], e["target"]) for e in approved.json()["edges"]], [("T", "Y")])
+            self.assertEqual(provider.call_args.kwargs["base_url"], "http://localhost:11434/v1")
+            self.assertTrue(provider.call_args.kwargs["api_key"])
+            self.assertEqual(provider.return_value.chat.completions.create.call_args.kwargs, preview["payload"])
+
+    def test_llm_is_unavailable_until_a_key_and_a_model_are_set(self):
+        def state():
+            return self.client.get("/api/workspace/session/").json()
+        self.assertFalse(state()["llm_available"])
+        self.assertIn("OPENAI_API_KEY", state()["llm_problem"])
+        with override_settings(OPENAI_API_KEY="test-key-not-used"):
+            self.assertFalse(state()["llm_available"])
+            self.assertIn("OPENAI_MODEL", state()["llm_problem"])
+            refused = self.new_client("ab" * 32, "review").post(
+                "/api/openai/suggest_edges/", {"variables": ["T", "Y"]}, format="json")
+            self.assertEqual(refused.status_code, 400)
+            self.assertIn("OPENAI_MODEL", refused.json()["error"])
+        with override_settings(OPENAI_API_KEY="test-key-not-used", OPENAI_MODEL="test-model"):
+            self.assertTrue(state()["llm_available"])
+            self.assertEqual(state()["llm_problem"], "")
+            self.assertEqual(state()["llm_destination"], "OpenAI API")
+
+    @override_settings(OPENAI_BASE_URL="https://user:secret@llm.example.org:8443/v1", OPENAI_MODEL="some-model")
+    def test_other_endpoints_are_named_without_embedded_credentials(self):
+        session = self.client.get("/api/workspace/session/").json()
+        self.assertEqual(session["llm_destination"], "llm.example.org:8443 (OpenAI-compatible endpoint)")
+        with patch("openai.OpenAI"):
+            preview = self.new_client("ab" * 32, "review").post(
+                "/api/openai/suggest_edges/", {"variables": ["T", "Y"]}, format="json").json()["review"]
+        self.assertEqual(preview["endpoint"], "https://llm.example.org:8443/v1")
+        self.assertEqual(preview["destination_kind"], "other")
+        self.assertNotIn("secret", json.dumps(preview))
 
     def test_invalid_seed_is_named_in_the_error(self):
         # APIClient credentials override per-call headers, so build bare clients here.

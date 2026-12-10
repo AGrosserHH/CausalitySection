@@ -12,6 +12,7 @@ https://docs.djangoproject.com/en/5.1/ref/settings/
 
 from pathlib import Path
 import os
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
@@ -37,12 +38,24 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # See https://docs.djangoproject.com/en/5.1/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "django-insecure-dev-key-change-me")
+INSECURE_DEV_SECRET_KEY = "django-insecure-dev-key-change-me"
+SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", INSECURE_DEV_SECRET_KEY)
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = env_bool("DJANGO_DEBUG", True)
+# Off unless .env turns it on, so an installation that omits the setting is not exposed.
+DEBUG = env_bool("DJANGO_DEBUG", False)
+
+if not DEBUG and SECRET_KEY == INSECURE_DEV_SECRET_KEY:
+    raise ImproperlyConfigured(
+        "DJANGO_SECRET_KEY is not set. For local development set DJANGO_DEBUG=True in "
+        "causalproject/.env (see .env.example); otherwise set a strong DJANGO_SECRET_KEY."
+    )
 
 ALLOWED_HOSTS = env_list("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1")
+
+# Where the database, uploads and logs are kept. The project folder by default; the
+# container image points this at a mounted volume so the data outlives the container.
+DATA_DIR = Path(os.getenv("AITIOLIN_DATA_DIR", "").strip() or BASE_DIR)
 
 # Application definition
 
@@ -95,7 +108,7 @@ WSGI_APPLICATION = "causal_project.wsgi.application"
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
-        "NAME": BASE_DIR / "db.sqlite3",
+        "NAME": DATA_DIR / "db.sqlite3",
         # Wait for concurrent writers instead of failing with "database is locked"
         # (the frontend can fire overlapping saves from debounced refreshers).
         "OPTIONS": {"timeout": 20},
@@ -147,10 +160,21 @@ CORS_ALLOWED_ORIGINS = env_list("DJANGO_CORS_ALLOWED_ORIGINS", "http://localhost
 CSRF_TRUSTED_ORIGINS = env_list("DJANGO_CSRF_TRUSTED_ORIGINS", "http://localhost:5173")
 
 MEDIA_URL = '/media/'
-MEDIA_ROOT = os.path.join(BASE_DIR, 'media')
+MEDIA_ROOT = os.path.join(DATA_DIR, 'media')
 
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
-OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+# Optional LLM assistance. Any endpoint that speaks the OpenAI chat-completions protocol
+# works, including a model server on this machine (Ollama: http://localhost:11434/v1,
+# LM Studio: http://localhost:1234/v1), which keeps reviewed requests off the internet.
+OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
+OPENAI_BASE_URL = (os.getenv("OPENAI_BASE_URL", "").strip() or OPENAI_DEFAULT_BASE_URL).rstrip("/")
+# Only the OpenAI API itself needs a key; local model servers ignore it.
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+# No built-in model name: one differs per endpoint and a default goes stale.
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "").strip()
+try:
+    OPENAI_TIMEOUT_SECONDS = max(5.0, min(600.0, float(os.getenv("OPENAI_TIMEOUT_SECONDS", "30"))))
+except ValueError:
+    OPENAI_TIMEOUT_SECONDS = 30.0
 
 if not DEBUG:
     SECURE_BROWSER_XSS_FILTER = True
@@ -158,7 +182,7 @@ if not DEBUG:
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
 
-LOG_DIR = BASE_DIR / "logs"
+LOG_DIR = DATA_DIR / "logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 LOGGING = {

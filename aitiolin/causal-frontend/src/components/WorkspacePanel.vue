@@ -45,7 +45,8 @@
       <summary>What leaves this machine? Privacy and deletion</summary>
       <dl v-if="session"><template v-for="(text, key) in session.data_flow" :key="key"><dt>{{ key.replaceAll('_', ' ') }}</dt><dd>{{ text }}</dd></template></dl>
       <label><input v-model="workspaceState.llmEnabled" type="checkbox" :disabled="busy || !session?.llm_available" /> Enable LLM-assisted actions, with a preview before every transmission</label>
-      <p v-if="!session?.llm_available">No provider key configured. Deterministic profiling, cleaning and heuristic model suggestions remain available.</p>
+      <p v-if="session?.llm_available">Reviewed requests go to: {{ session.llm_destination }} · Model: {{ session.llm_model }}</p>
+      <p v-else>{{ session?.llm_problem || "No LLM endpoint is configured." }} Deterministic profiling, cleaning and heuristic model suggestions remain available.</p>
       <p v-if="session">Server access expires: {{ session.expires_at }}</p>
       <div class="toolbar">
         <label>Maximum remaining retention <select v-model.number="retention" :disabled="busy"><option :value="1">1 hour</option><option :value="6">6 hours</option><option :value="24">24 hours</option></select></label>

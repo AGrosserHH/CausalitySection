@@ -62,7 +62,7 @@ full analysis, DAG, robustness checks and the review-driven revisions.
    decisive choice in this example. Run it both ways if you want to see the
    difference: in levels a handful of very rich countries dominate a linear fit
    and the adjusted effect vanishes; in logs the relationship is clear.
-4. **3. Suggest causal model.** With an `OPENAI_API_KEY` configured, the LLM
+4. **3. Suggest causal model.** With an LLM endpoint configured and enabled, the LLM
    should propose `gdp_per_capita` as a confounder into both
    `health_expenditure_per_capita` and `child_mortality_rate`. Without a key,
    the heuristic fallback has no name-pattern or binary-column signal to latch

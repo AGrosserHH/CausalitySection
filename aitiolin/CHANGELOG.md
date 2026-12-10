@@ -1,5 +1,58 @@
 # Changelog
 
+## 0.2.0-prototype.1 — 2026-11-30
+
+This version also contains the dated entries below, back to `0.1.0-prototype.1`.
+
+- Fix the Graph Copilot's data check. The AI-draft route checked proposed edges against the upload
+  as loaded, where categories and yes/no values are text. Such columns counted as unobserved, so the
+  coverage check rejected every edge that touched one and the edge was shown as a conflict: on the
+  Churn sample, all edges into `Churn`. The verifier now encodes text columns itself, the way the
+  estimators do, and measures coverage on the data as supplied, counting blank cells as missing.
+  Copilot confidence, status and recommended action change for data with text columns. The
+  Causality Agent's coverage figures now reflect real missing values instead of always being 100%.
+- LLM assistance works with any endpoint that speaks the OpenAI chat-completions protocol, set with
+  `OPENAI_BASE_URL`. A model server on the same machine (Ollama, LM Studio) needs no key and keeps
+  reviewed requests off the internet. The privacy panel and the review dialog name the destination
+  and its address; credentials embedded in a URL are never shown. `store=false` is sent to the
+  OpenAI API only. Replies with text or a code fence around the JSON are accepted.
+  `OPENAI_TIMEOUT_SECONDS` raises the 30-second limit for slow local models.
+- **Breaking:** `OPENAI_MODEL` no longer defaults to `gpt-4o-mini`. LLM assistance is unavailable
+  until a model is named; installations that set only `OPENAI_API_KEY` must add `OPENAI_MODEL`.
+- One-command start with Docker: `docker compose up --build`, then `http://localhost:8080`. The
+  backend runs behind gunicorn as a non-root user, the built frontend behind nginx, published on
+  `127.0.0.1` only. Data lives in a volume, a secret key is generated on first start, and a second
+  container removes expired sessions hourly. `AITIOLIN_DATA_DIR` sets where the database, uploads
+  and logs are kept. CI builds the images, starts the stack and smoke-tests it.
+
+## Time-series windows, safer defaults and documentation fixes — 2026-11-15
+
+- Fix time-series windows. Rows were sorted by entity and then cut by position, so with more than
+  one entity a "window" held some entities' whole history instead of a period of time, and its start
+  and end dates were wrong. Windows are now consecutive periods shared by all entities, each with about
+  the same number of distinct timestamps. Lags are taken over each entity's full history, so a window
+  keeps the earlier source values its first targets depend on. Results for multi-entity data change.
+  The response reports the number of windows formed, the number requested, and a diagnostic when
+  there are fewer distinct timestamps than requested windows.
+- `DJANGO_DEBUG` now defaults to off. With debug off, the backend refuses to start until a
+  `DJANGO_SECRET_KEY` is set. `.env.example` still turns debug on for local development; existing
+  local `.env` files without `DJANGO_DEBUG=True` need that line added.
+- Fix stale `CausalGUI/` paths, hard-coded local paths and the claim that `.env` already exists in
+  the READMEs.
+- Remove `website/`. The aitiolin.io pages, including the former technical methods page, are kept
+  outside this repository; the README links to the published methods guide instead.
+
+## Upgrade safety, draft prereleases and scheduled cleanup — 2026-09-22
+
+- Migration `0010_workspace_models` now carries rows over from the tables of the former `p0` app
+  before dropping them, so an installation that ran the 15–17 September version keeps its sessions,
+  ownership links, tracked files and run records. Fresh installations are unaffected. A migration
+  test covers the copy.
+- Restore the draft-prerelease job that was lost when `.github/` was untracked: a tag matching
+  `VERSION` builds a source archive and creates a draft prerelease after the checks pass.
+- Add `scripts/schedule_purge_sessions.ps1`, which registers the hourly `purge_sessions` Task
+  Scheduler job on Windows.
+
 ## Consolidation — 2026-09-17
 
 Structure only; no behaviour change. All five comparison estimators and the legacy estimator return

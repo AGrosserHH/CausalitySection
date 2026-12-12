@@ -44,12 +44,14 @@
           <caption>Original variables remain DAG nodes; nominal predictors are one-hot encoded internally.</caption>
           <thead><tr><th scope="col">Adjust</th><th scope="col">Variable</th><th scope="col">Encoding</th><th scope="col">Reference</th><th scope="col">Treatment interaction</th></tr></thead>
           <tbody><tr v-for="cov in form.covariates" :key="cov.name">
-            <td><input v-model="cov.enabled" type="checkbox" :aria-label="`Adjust for ${cov.name}`" /></td><th scope="row">{{ cov.name }}</th>
+            <td><input v-model="cov.enabled" type="checkbox" :disabled="form.method === 'descriptive_difference'" :aria-label="`Adjust for ${cov.name}`" /></td><th scope="row">{{ cov.name }}</th>
             <td><select v-model="cov.kind" :aria-label="`Encoding for ${cov.name}`"><option value="numeric">Numeric</option><option value="nominal">Nominal / one-hot</option></select></td>
             <td><select v-if="cov.kind === 'nominal'" v-model="cov.reference" :aria-label="`Reference for ${cov.name}`"><option v-for="level in cov.levels" :key="level" :value="level">{{ level }}</option></select><span v-else>Not applicable</span></td>
-            <td><input v-model="cov.interaction" type="checkbox" :disabled="!cov.enabled || !['linear_regression','logistic_regression'].includes(form.method)" :aria-label="`Treatment interaction with ${cov.name}`" /></td>
+            <td><input v-model="cov.interaction" type="checkbox" :disabled="!cov.enabled || !REGRESSION_METHODS.includes(form.method)" :aria-label="`Treatment interaction with ${cov.name}`" /></td>
           </tr></tbody>
         </table></div>
+        <p v-if="form.method === 'descriptive_difference'" role="note">The descriptive difference uses no adjustment variables: the selections above are kept but not sent.</p>
+        <p v-else-if="!REGRESSION_METHODS.includes(form.method)" role="note">Treatment interactions need an outcome regression and are cleared for this method.</p>
         <p>Numeric category codes are not automatically recognized as nominal. Check the event definition, references and measurement timing. Treatment descendants cannot be adjusted for in this total-effect path.</p>
       </fieldset>
       <fieldset :disabled="busy">
@@ -82,13 +84,49 @@
         <p v-if="result.diagnostics.weights">Effective sample sizes: treated {{ numberText(result.diagnostics.weights.treated_ess) }}, control {{ numberText(result.diagnostics.weights.control_ess) }}.</p>
         <p>{{ result.diagnostics.propensity_model }}</p>
       </details>
+      <section class="checks">
+        <h4>Checks for this comparison</h4>
+        <p>Other estimators, a shuffled treatment, an added noise variable, random subsets of the rows and the strength an unobserved confounder would need. Every check runs on this recorded comparison: the same rows, treatment values, target population and adjustment variables.</p>
+        <p v-if="result.analysis_kind === 'descriptive'">A descriptive difference makes no causal claim, so there is nothing for these checks to test.</p>
+        <button v-else type="button" :disabled="busy" @click="runChecks">Run checks for this comparison</button>
+        <p v-if="checksError" role="alert">{{ checksError }}</p>
+        <div v-if="shownChecks" aria-live="polite">
+          <p><strong>{{ shownChecks.summary }}</strong></p>
+          <article v-for="check in shownChecks.checks" :key="check.id" class="check">
+            <h5>{{ check.label }} <span :class="['check-status', check.status]">{{ checkStatusText(check.status) }}</span></h5>
+            <p class="check-note">{{ check.question }}</p>
+            <p>{{ check.summary }}</p>
+            <div v-if="check.estimates" class="table-wrap">
+              <table>
+                <caption>Estimates on the rows of this comparison</caption>
+                <thead><tr><th scope="col">Estimator</th><th scope="col">Estimate</th><th scope="col">Note</th></tr></thead>
+                <tbody>
+                  <tr v-for="row in check.estimates" :key="row.method"><th scope="row">{{ row.label }}</th><td class="figure">{{ estimateText(row, binaryChecks) }}</td><td>{{ estimateNote(row) }}</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div v-if="check.points" class="table-wrap">
+              <table>
+                <caption>If an unobserved confounder explained this share of the remaining variation in both the treatment and the outcome, the linear-regression estimate could move as far as this. A change of sign means the confounder could account for the whole estimate.</caption>
+                <thead><tr><th scope="col">Share explained</th><th scope="col">Estimate</th></tr></thead>
+                <tbody>
+                  <tr v-for="point in check.points" :key="point.confounder_strength"><th scope="row">{{ Math.round(100 * point.confounder_strength) }}%</th><td class="figure">{{ effectText(point.adjusted_effect, binaryChecks) }}</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p v-if="check.detail" class="check-note">{{ check.detail }}</p>
+          </article>
+          <p>{{ shownChecks.note }} Recorded with this comparison: exporting the checks under <strong>Reproducibility exports</strong> includes the comparison itself.</p>
+        </div>
+      </section>
       <details><summary>Encoding, exclusions and full recorded output</summary><pre>{{ JSON.stringify(result, null, 2) }}</pre></details>
-      <p>Use <strong>Reproducibility exports</strong> above to export this recorded comparison. Legacy diagnostic results are not reused for this comparison.</p>
+      <p>Use <strong>Reproducibility exports</strong> above to export this recorded comparison. The robustness dashboard under Run Inference is a separate analysis with its own variable coding; its results are not reused here.</p>
     </article>
     <details v-if="graphId"><summary>Named runs, comparison and restore</summary>
       <button type="button" :disabled="busy" @click="refreshHistory">Refresh named runs</button>
       <div class="fields"><label>First run <select v-model="compareIds[0]"><option value="">Select</option><option v-for="r in runs" :key="r.id" :value="r.id">{{ r.name }} · {{ r.created_at }}</option></select></label><label>Second run <select v-model="compareIds[1]"><option value="">Select</option><option v-for="r in runs" :key="r.id" :value="r.id">{{ r.name }} · {{ r.created_at }}</option></select></label></div>
       <button type="button" :disabled="busy || !compareIds[0] || !compareIds[1]" @click="compareRuns">Compare recorded specifications</button>
+      <p v-if="comparison?.disagreement" role="alert"><strong>The two runs disagree.</strong> {{ comparison.disagreement }}</p>
       <pre v-if="comparison">{{ JSON.stringify(comparison, null, 2) }}</pre>
       <label>Restore a comparison JSON/ZIP bundle using this graph's raw data <input type="file" accept=".json,.zip" :disabled="busy" @change="selectBundle" /></label>
       <p>Load the matching raw CSV first. Preview validates the graph and cleaning replay, then confirmation creates a new graph. Existing analyses are never overwritten. Bundles without a reviewed comparison are not imported.</p>
@@ -100,10 +138,15 @@
 <script setup>
 import { computed, reactive, ref, watch } from 'vue'
 import client, { workspaceState } from '../workspace/client.js'
-import { availableMethods, numberText, requestSpec, histogramRows } from '../analysis/contracts.mjs'
+import { availableMethods, numberText, requestSpec, histogramRows, REGRESSION_METHODS, checkStatusText, effectText, estimateText, estimateNote } from '../analysis/contracts.mjs'
 const props=defineProps({graphId:{type:[Number,String],default:null},variables:{type:Array,default:()=>[]},treatmentId:{type:[Number,String],default:''},outcomeId:{type:[Number,String],default:''},graphRevision:{type:Number,default:0},dataRevision:{type:String,default:''},prepareGraph:{type:Function,default:null}})
 const emit=defineEmits(['sample-loaded'])
 const schema=ref(null),reviewed=ref(false),independent=ref(false),result=ref(null),stale=ref(false),error=ref(''),message=ref(''),working=ref(false)
+// Checks belong to one recorded run. They are shown only next to that run's result.
+const checks=ref(null),checksError=ref('')
+const shownChecks=computed(()=>checks.value&&result.value&&checks.value.comparison?.run_id===result.value.run_id?checks.value:null)
+const binaryChecks=computed(()=>shownChecks.value?.specification.outcome_kind==='binary')
+watch(result,()=>{checksError.value=''})
 const runs=ref([]),compareIds=ref(['','']),comparison=ref(null),bundleFile=ref(null),importPreview=ref(null),importConfirmed=ref(false),pendingRestore=ref(null),configuredRoles=ref('')
 const form=reactive({name:'Reviewed comparison',treatment_kind:'categorical',outcome_kind:'continuous',control_value:'',treatment_value:'',event_value:'',estimand:'ATE',method:'linear_regression',units:'outcome units',covariates:[],missing:'error',uncertainty:'auto',confidence:.95,bootstrap_reps:200})
 const treatmentName=computed(()=>props.variables.find(v=>String(v.id)===String(props.treatmentId))?.name||'')
@@ -116,6 +159,14 @@ const histRows=computed(()=>histogramRows(result.value?.diagnostics.histogram))
 const maxBin=computed(()=>Math.max(1,...histRows.value.flatMap(r=>[r.treated,r.control])))
 function fail(e){error.value=e?.response?.data?.error||e.message||'Comparison request failed.'}
 function invalidate(){reviewed.value=false;stale.value=true;importPreview.value=null;importConfirmed.value=false}
+// Keep what the form stores in step with what the chosen estimator accepts, so the
+// controls show exactly what will be sent and a disabled control never holds a live value.
+watch(()=>form.method,method=>{
+ if(!REGRESSION_METHODS.includes(method))for(const c of form.covariates)c.interaction=false
+ if(method==='descriptive_difference')form.estimand='ATE'
+})
+watch(()=>form.treatment_kind,kind=>{if(kind==='continuous')form.estimand='ATE'})
+watch(methods,list=>{if(!list.some(([value])=>value===form.method))form.method='linear_regression'})
 watch(form,invalidate,{deep:true});watch(()=>props.graphRevision,invalidate);watch(()=>props.dataRevision,invalidate);watch(()=>workspaceState.seed,invalidate)
 watch([()=>props.graphId,treatmentName,outcomeName],()=>{schema.value=null;independent.value=false;invalidate();runs.value=[];compareIds.value=['',''];comparison.value=null})
 async function refreshSchema(){
@@ -144,6 +195,14 @@ async function run(){
   stale.value=props.graphRevision!==revision;message.value='Comparison recorded. Inspect uncertainty, exclusions and group comparability.';await refreshHistory()
  }catch(e){fail(e)}finally{working.value=false}
 }
+// Names the recorded run and sends nothing else, so the checks cannot use other settings than the
+// comparison did. The graph is deliberately not saved first: the server compares the saved state
+// with the recorded one and refuses when they differ.
+async function runChecks(){
+ working.value=true;checksError.value=''
+ try{checks.value=(await client.post('/api/analysis/checks/',{run_id:result.value.run_id})).data}
+ catch(e){checksError.value=e?.response?.data?.error||e.message||'The checks could not be run.'}finally{working.value=false}
+}
 async function loadSynthetic(id){working.value=true;error.value='';try{emit('sample-loaded',(await client.post(`/api/analysis/examples/${id}/load/`,{})).data);message.value='Synthetic data loaded. Review current data and graph before estimating.'}catch(e){fail(e)}finally{working.value=false}}
 async function refreshHistory(){try{runs.value=(await client.get('/api/analysis/history/',{params:{graph_id:props.graphId}})).data.runs}catch(e){fail(e)}}
 async function compareRuns(){working.value=true;error.value='';try{comparison.value=(await client.post('/api/analysis/compare/',{run_ids:compareIds.value})).data}catch(e){fail(e)}finally{working.value=false}}
@@ -153,5 +212,5 @@ async function previewImport(){working.value=true;error.value='';importConfirmed
 async function confirmImport(){working.value=true;error.value='';try{const data=importForm();data.append('confirmed','true');data.append('approval_digest',importPreview.value.approval_digest);const r=(await client.post('/api/analysis/bundles/restore/',data)).data;pendingRestore.value=r.comparison_specification;workspaceState.seed=r.comparison_specification.seed;emit('sample-loaded',r);schema.value=null;result.value=null;importPreview.value=null;importConfirmed.value=false;message.value='Restored into a new graph without estimating. Review current data and graph to load its settings.'}catch(e){fail(e)}finally{working.value=false}}
 </script>
 <style scoped>
-.analysis-panel{border:1px solid var(--color-border,#ccd3dd);background:var(--color-background,#fff);padding:14px;margin:12px 0;border-radius:8px;min-width:0}summary{cursor:pointer;font-weight:650;padding:.5rem 0}p{line-height:1.6}.actions{display:flex;gap:.6rem;flex-wrap:wrap}.fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:12px}label{display:block;line-height:1.5;margin:.4rem 0}.fields label{display:flex;flex-direction:column;gap:5px}fieldset{min-width:0;margin:14px 0;padding:12px;border:1px solid var(--color-border,#ccd3dd);border-radius:8px}legend{font-weight:650}input:not([type=checkbox]),select,button{max-width:100%;min-height:40px;padding:8px;border:1px solid var(--color-border,#ccd3dd);border-radius:6px}button{cursor:pointer}button:disabled{cursor:not-allowed;opacity:.55}pre{max-height:320px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:.82rem}.table-wrap{overflow-x:auto}table{border-collapse:collapse;width:100%}caption{text-align:left;padding:.6rem 0}th,td{text-align:left;padding:.5rem;border-bottom:1px solid var(--color-border,#ccd3dd)}.bar{display:inline-block;height:.5rem;background:currentColor;opacity:.55}.notice{border-left:3px solid currentColor;padding:.6rem}button:focus-visible,summary:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid currentColor;outline-offset:3px}
+.analysis-panel{border:1px solid var(--color-border,#ccd3dd);background:var(--color-background,#fff);padding:14px;margin:12px 0;border-radius:8px;min-width:0}summary{cursor:pointer;font-weight:650;padding:.5rem 0}p{line-height:1.6}.actions{display:flex;gap:.6rem;flex-wrap:wrap}.fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:12px}label{display:block;line-height:1.5;margin:.4rem 0}.fields label{display:flex;flex-direction:column;gap:5px}fieldset{min-width:0;margin:14px 0;padding:12px;border:1px solid var(--color-border,#ccd3dd);border-radius:8px}legend{font-weight:650}input:not([type=checkbox]),select,button{max-width:100%;min-height:40px;padding:8px;border:1px solid var(--color-border,#ccd3dd);border-radius:6px}button{cursor:pointer}button:disabled{cursor:not-allowed;opacity:.55}pre{max-height:320px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:.82rem}.table-wrap{overflow-x:auto}table{border-collapse:collapse;width:100%}caption{text-align:left;padding:.6rem 0}th,td{text-align:left;padding:.5rem;border-bottom:1px solid var(--color-border,#ccd3dd)}.bar{display:inline-block;height:.5rem;background:currentColor;opacity:.55}.notice{border-left:3px solid currentColor;padding:.6rem}.checks{margin:14px 0;padding-top:.4rem;border-top:1px solid var(--color-border,#ccd3dd)}.check{margin:12px 0;padding:10px 12px;border:1px solid var(--color-border,#ccd3dd);border-radius:8px}.check h5{margin:0 0 .2rem;font-size:1rem}.check-status{margin-left:.5rem;padding:.1rem .5rem;border:1px solid currentColor;border-radius:999px;font-size:.8rem;font-weight:600;white-space:nowrap}.check-status.warning{border-width:2px}.check-status.unavailable,.check-status.information{font-weight:400}.check-note{font-size:.9rem;opacity:.8}td.figure{white-space:nowrap}button:focus-visible,summary:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid currentColor;outline-offset:3px}
 </style>

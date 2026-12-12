@@ -20,6 +20,12 @@
       </article>
     </div>
 
+    <ul v-if="codingNotes.length" class="coding-notes">
+      <li v-for="note in codingNotes" :key="note.variable" :class="`coding-${note.severity}`">
+        <strong>{{ note.severity === 'warning' ? 'Check the coding' : 'Coding' }}:</strong> {{ note.message }}
+      </li>
+    </ul>
+
     <div v-if="estimandSections.length" class="estimand-block">
       <h4>Identification Summary</h4>
       <div class="estimand-list">
@@ -65,6 +71,9 @@ const props = defineProps({
 })
 
 const hasResult = computed(() => props.inferenceResponse !== null || props.inferenceResult !== null)
+
+// How text columns were turned into numbers; a warning when that decides what the estimate means.
+const codingNotes = computed(() => props.inferenceResponse?.variable_coding || [])
 
 const effectValue = computed(() => {
   const value = props.inferenceResponse?.estimated_effect ?? props.inferenceResult
@@ -182,6 +191,25 @@ const formattedResponse = computed(() => JSON.stringify(props.inferenceResponse 
 .result-value-small {
   font-size: 0.95rem;
   font-weight: 500;
+}
+
+.coding-notes {
+  list-style: none;
+  margin: 0 0 14px;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.coding-notes li {
+  border-left: 3px solid var(--color-border);
+  padding: 6px 10px;
+  font-size: 0.92em;
+}
+
+.coding-notes .coding-warning {
+  border-left-color: #d97706;
+  background: rgba(217, 119, 6, 0.08);
 }
 
 .estimand-block {

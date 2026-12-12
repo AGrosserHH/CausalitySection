@@ -1430,24 +1430,31 @@ function previewTimeSeriesWindow(index) {
     name: node.variableName,
     position: node.position,
   }))
-  const previewEdges = (windowData.edges || []).map((edge) => ({
-    source: edge.source,
-    target: edge.target,
-    directed: true,
-    manual_lock: false,
-    status: edge.status,
-    evidence: [
-      {
-        evidence_type: "temporal_prior",
-        status: edge.status === "rejected" ? "rejected" : edge.status,
-        score: edge.strength,
-        details: {
-          lag: edge.best_lag,
-          window: windowData.label,
-        },
-      },
-    ],
-  }))
+  const previewEdges = (windowData.edges || []).map((edge) => {
+    // A window without enough observations says nothing about the edge: draw it
+    // without a status instead of as rejected, and attach no evidence.
+    const measured = edge.status !== "insufficient_evidence"
+    return {
+      source: edge.source,
+      target: edge.target,
+      directed: true,
+      manual_lock: false,
+      status: measured ? edge.status : "",
+      evidence: measured
+        ? [
+            {
+              evidence_type: "temporal_prior",
+              status: edge.status,
+              score: edge.strength,
+              details: {
+                lag: edge.best_lag,
+                window: windowData.label,
+              },
+            },
+          ]
+        : [],
+    }
+  })
 
   graphCanvasRef.value.syncGraph({ nodes: previewNodes, edges: previewEdges })
   setStatus(`Previewing ${windowData.label} on the graph canvas.`)
@@ -1608,8 +1615,14 @@ async function runAgentCompareModels() {
       }
       agentComparisonResult.value = await agentCompareModels(payload)
       const verdict = agentComparisonResult.value?.stability?.verdict || "unknown"
+      const verdictText = {
+        stable: "the estimate is stable across the competing graph structures",
+        moderate: "the direction holds across the competing graph structures, but the size of the estimate depends on the graph",
+        unstable: "the estimate changes sign across the competing graph structures",
+        insufficient: "only one graph structure produced an estimate",
+      }[verdict] || "stability could not be assessed"
       setStatus(
-        `Model comparison finished: the estimate is ${verdict} across competing graph structures. See the comparison block in the agent panel.`,
+        `Model comparison finished: ${verdictText}. See the comparison block in the agent panel.`,
         verdict === "unstable" ? "error" : "success",
       )
     } catch (error) {

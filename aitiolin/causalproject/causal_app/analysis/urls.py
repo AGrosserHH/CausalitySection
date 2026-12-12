@@ -9,6 +9,7 @@ urlpatterns=[
     path('estimate/',guard(views.estimate,'workspace_analysis_estimate')),
     path('history/',guard(views.history,'workspace_analysis_history')),
     path('compare/',guard(views.compare,'workspace_analysis_compare')),
+    path('checks/',guard(views.checks,'workspace_analysis_checks')),
     path('bundles/preview/',guard(views.preview_restore,'workspace_analysis_preview')),
     path('bundles/restore/',guard(views.restore,'workspace_analysis_restore')),
     path('examples/<slug:sample_id>/load/',guard(views.load_synthetic,'workspace_analysis_example')),

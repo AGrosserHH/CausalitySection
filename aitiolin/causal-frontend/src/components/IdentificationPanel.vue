@@ -57,7 +57,7 @@
       <article class="assessment-card">
         <h4>Minimal sets</h4>
         <ul v-if="result.minimal_adjustment_sets?.length" class="compact-list">
-          <li v-for="(item, index) in result.minimal_adjustment_sets" :key="`min-${index}`">{{ item.join(', ') || 'None' }}</li>
+          <li v-for="(item, index) in result.minimal_adjustment_sets" :key="`min-${index}`">{{ item.join(', ') || 'Nothing needs adjusting' }}</li>
         </ul>
         <p v-else>None</p>
       </article>
@@ -70,26 +70,36 @@
 
     <div class="assessment-grid">
       <article class="assessment-card">
-        <h4>Open backdoor paths</h4>
+        <h4>Causal paths</h4>
+        <ul v-if="result.causal_paths?.length" class="compact-list">
+          <li v-for="item in result.causal_paths" :key="item">{{ item }}</li>
+        </ul>
+        <p v-else>None: the graph has no directed path from treatment to outcome</p>
+        <p class="card-note">These carry the effect being estimated.</p>
+      </article>
+      <article class="assessment-card">
+        <h4>Open non-causal paths</h4>
         <ul v-if="result.open_backdoor_paths?.length" class="compact-list">
           <li v-for="item in result.open_backdoor_paths" :key="item">{{ item }}</li>
         </ul>
-        <p v-else>None detected</p>
+        <p v-else>None</p>
+        <p class="card-note">Backdoor and collider paths the adjustment set leaves open bias the estimate.</p>
       </article>
       <article class="assessment-card">
-        <h4>Blocked paths</h4>
+        <h4>Blocked non-causal paths</h4>
         <ul v-if="result.blocked_paths?.length" class="compact-list">
           <li v-for="item in result.blocked_paths" :key="item">{{ item }}</li>
         </ul>
-        <p v-else>None recorded</p>
+        <p v-else>None</p>
       </article>
-      <article class="assessment-card">
-        <h4>Graph issues</h4>
-        <ul v-if="result.graph_issues?.length" class="compact-list">
-          <li v-for="item in result.graph_issues" :key="item">{{ item }}</li>
-        </ul>
-        <p v-else>No graph issues detected</p>
-      </article>
+    </div>
+
+    <div class="assessment-card">
+      <h4>Graph issues</h4>
+      <ul v-if="result.graph_issues?.length" class="compact-list">
+        <li v-for="item in result.graph_issues" :key="item">{{ item }}</li>
+      </ul>
+      <p v-else>No graph issues detected</p>
     </div>
   </section>
 </template>
@@ -186,6 +196,12 @@ function joinList(values) {
 
 .assessment-card p {
   margin: 0 0 6px;
+}
+
+.assessment-card .card-note {
+  margin: 6px 0 0;
+  font-size: 0.85em;
+  opacity: 0.75;
 }
 
 .assessment-reasons,

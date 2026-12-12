@@ -18,9 +18,15 @@ from causal_app.workspace.service import WorkspaceError, owned_graph, snapshot, 
 from causal_app.workspace.views import create_graph, parse_csv
 from . import ANALYSIS_VERSION
 from .engine import AnalysisError, METHODS, analyze, inspect_columns, validate_spec
+from .checks import AGREEMENT_LIMIT, run_checks
 from .bundles import MAX_ARCHIVE, read_bundle, validate_document
 from .restoration import replay
 from .examples import example
+
+# Comparable runs that differ by more than this share of the larger estimate are flagged.
+# A judgement call, stated in the message itself. One limit for comparing two runs and for
+# the estimator check of a single run.
+DISAGREEMENT_LIMIT = AGREEMENT_LIMIT
 
 def errors(fn):
     @wraps(fn)
@@ -91,9 +97,47 @@ def compare(request):
                 and ea.get('analysis_rows_sha256')==eb.get('analysis_rows_sha256') and ea['analysis_kind']==eb['analysis_kind'])
     diffs=[{'field':k,'before':sa.get(k),'after':sb.get(k)} for k in sorted(set(sa)|set(sb)) if sa.get(k)!=sb.get(k)]
     if a['snapshot']['dag']!=b['snapshot']['dag']:diffs.append({'field':'dag','before':a['snapshot']['dag'],'after':b['snapshot']['dag']})
+    # Two specifications that answer the same question on the same rows should land close
+    # together. When they do not, the method or model is moving the answer; say so.
+    difference=eb['estimated_effect']-ea['estimated_effect'] if comparable else None;relative=None;disagreement=''
+    largest=max(abs(ea['estimated_effect']),abs(eb['estimated_effect']))
+    if comparable and largest>0:
+        relative=abs(difference)/largest
+        if relative>DISAGREEMENT_LIMIT:
+            disagreement=(f'These two specifications ask the same question of the same rows but differ by {relative:.0%} of the larger estimate '
+                          f'(more than {DISAGREEMENT_LIMIT:.0%}). The result depends on the method or model: check overlap and balance in both runs, and report the range, not one number.')
     return reply({'comparable_scale_and_sample':comparable,'differences':diffs,'effects':[ea['estimated_effect'],eb['estimated_effect']],
-                  'difference':eb['estimated_effect']-ea['estimated_effect'] if comparable else None,
+                  'difference':difference,'relative_difference':relative,'disagreement':disagreement,
                   'note':'Specification comparison, not selection of a true graph. Different targets/data/samples suppress the numerical difference.'})
+
+@api_view(['POST'])
+@errors
+def checks(request):
+    """Checks for one recorded comparison: same data, graph, specification and rows.
+
+    The comparison is named by its run, never described again by the client, so the checks
+    cannot drift from the definition they refer to. They are recorded under the comparison's
+    analysis key, which puts both into one export bundle.
+    """
+    try:run_id=uuid.UUID(str(request.data.get('run_id')))
+    except (ValueError,TypeError):raise AnalysisError('Invalid run ID.') from None
+    record=RunRecord.objects.filter(pk=run_id,workspace=request.workspace,operation='p1_estimate').first()
+    if record is None:raise WorkspaceError('Run not found in this session.',404)
+    graph=owned_graph(request.workspace,record.graph_id);frame,snap,_state=current(graph)
+    spec=record.payload['p1']['specification']
+    # The key covers the data files, the graph, the cleaning history, the code and the specification.
+    if digest({'analysis_version':ANALYSIS_VERSION,'snapshot':snap,'specification':spec})!=record.analysis_key:
+        raise WorkspaceError('The saved data, the graph (its layout included) or the application changed after this comparison '
+                             'was recorded. Run the comparison again, then check it.',409,'stale_state')
+    started=timezone.now();result=run_checks(frame,snap['dag'],spec,recorded=record.payload['result'])
+    result['comparison']={'run_id':str(record.pk),'name':spec['name'],'recorded_at':record.created_at.isoformat()}
+    stage=RunRecord.objects.create(workspace=request.workspace,graph=graph,operation='p1_checks',analysis_key=record.analysis_key,
+        payload=json_ready({'snapshot':snap,'query':record.payload['query'],'configuration':spec,'p1':record.payload['p1'],
+          'comparison_run_id':str(record.pk),'status':'completed','http_status':200,'started_at':started.isoformat(),
+          'finished_at':timezone.now().isoformat(),'environment':environment(),
+          'seed':{'requested':spec['seed'],'checks':'NumPy default_rng([seed, check number]) per check','llm':'No provider call'},
+          'result':redact(result)}))
+    return reply({**result,'run_id':str(stage.pk),'analysis_key':record.analysis_key})
 
 def import_request(request):
     upload=request.FILES.get('bundle')

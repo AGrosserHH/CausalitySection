@@ -1,5 +1,156 @@
 # Changelog
 
+## Checks that refer to a reviewed comparison — 2026-12-11
+
+Not yet part of a tagged version. Adds one endpoint and one kind of record; no existing result
+changes.
+
+- Reviewed comparison: "Run checks for this comparison" checks a recorded comparison on its own
+  definition. The request names the run and nothing else, and the checks repeat that
+  comparison's calculation on the same rows, treatment values, coding, target population and
+  adjustment variables. Until now the only robustness checks were the dashboard under Run
+  Inference, which codes variables its own way and could not refer to a reviewed comparison.
+- Five checks: the other estimators that fit the comparison (flagged when the adjusted estimates
+  lie more than 15% of the largest one apart), 100 runs with the treatment shuffled, 20 runs with
+  an added noise variable, 20 runs on random 80% subsets, and the robustness value of Cinelli and
+  Hazlett (2020) for the linear outcome regression. Each states what it found, what it flags and
+  what it cannot show. On the Churn sample, month-to-month against two-year contracts, the
+  estimators range from -25.9 to -37.6 percentage points, which is flagged; the other checks pass.
+- `POST /api/analysis/checks/` with `run_id`. Refused with `stale_state` when the saved data, the
+  graph or the application changed after the comparison was recorded, and with `not_reproduced`
+  when the recorded estimate does not come out again. A descriptive difference has no checks.
+- The checks are recorded as `p1_checks` under the comparison's analysis key. Exporting them
+  includes the comparison, and the bundle still restores it.
+- The engine has `point_estimate`, the calculation behind the number `analyze` reports. A test
+  holds the two equal for every method and target population.
+- Not included: benchmarks of the robustness value against observed variables, a placebo outcome,
+  and the three repeated checks above 10,000 observations. The robustness dashboard is unchanged.
+
+## Matching ties, label-independent edge checks and time-series evidence — 2026-12-11
+
+Not yet part of a tagged version. Results change for propensity matching with tied scores, for
+Copilot and agent checks that involve text categories, and for time-series edges.
+
+- Fix propensity matching in Reviewed comparison. It picked one nearest neighbour, and among
+  observations with the same propensity score the pick depended on the order of the rows. With no
+  adjustment variable every score is equal: on the synthetic campaign the estimate was +53, +3 or
+  -47 percentage points for three orderings of the same 1,500 rows. With one three-level variable it
+  still ranged from -14 to +37. Tied observations now share the match equally, which makes the
+  estimate independent of row order; untied data give the same estimate as before. Matching without
+  an adjustment variable is refused. The result reports the number of distinct scores, the matches
+  that were ties and the observations used as matches.
+- Make the Graph Copilot's association checks independent of category names. Text categories were
+  coded 0, 1, 2, … alphabetically and correlated as numbers, so renaming a category could change a
+  score from 0.87 to 0.00 and the recommendation with it. The checks now use the Pearson
+  correlation for numbers, the correlation ratio for categories against a number and Cramér's V for
+  two sets of categories, with the same measures in the partial check and in the agent's LLM-free
+  edge proposals. Identifier-like text is not assessed and no longer used as a control. Each check
+  names its measure (`metric`) and the partial check its controls (`controls`).
+- Time-series mode no longer counts a window without enough observations as an association of
+  zero. Such windows are reported as not measurable and left out of strength and stability. An edge
+  with fewer than two measurable windows is `insufficient_evidence`, with null strength or
+  stability, instead of a stability of 1.0 next to "rejected". Edges report `valid_windows`. A
+  measured association of exactly zero is kept as zero.
+- Reviewed comparison form: a treatment interaction ticked under an outcome regression stayed
+  active behind its disabled checkbox after switching to weighting or matching, and the request
+  was rejected. Interactions are cleared on such a switch and never sent without a regression; a
+  descriptive difference sends no adjustment; a method or target that no longer fits the variable
+  types is reset.
+
+## Path check, consistent results and Django 5.2 — 2026-12-11
+
+Not yet part of a tagged version. Several outputs change; the numbers of the estimators do not.
+
+- Fix the backdoor-path review. It treated every path between treatment and outcome as a backdoor
+  path, including the direct causal edge, so it warned on practically every graph; and it counted a
+  path as blocked whenever any node on it was adjusted for, although adjusting for a collider opens a
+  path. Paths are now sorted into causal paths and non-causal paths, a collider blocks until it or a
+  descendant is adjusted for, and the verdict comes from d-separation over the whole graph. Adjusting
+  for a variable caused by the treatment is reported. Paths are written with their real arrows
+  (`Contract <- tenure -> Churn`). "Minimal sets" now holds one smallest sufficient set. The panel's
+  badge and reasons follow the corrected check. New response field: `causal_paths`.
+- Say how a text treatment or outcome was turned into numbers (`variable_coding` on Run Inference
+  and the robustness dashboard). A treatment with more than two categories is coded 0, 1, 2, … in
+  alphabetical order and estimated per step, which assumes ordered, equally spaced categories; this
+  now carries a warning and points to Reviewed comparison.
+- Propensity estimators need a two-level treatment. For any other treatment the robustness dashboard
+  lists them as not applicable, with the reason, without running them and reporting an error.
+- Measure estimator agreement against the size of the effect. The fixed limit of 0.2 let estimates
+  of 0.26 and 0.38 pass as agreeing; estimators more than 15% of the largest estimate apart are now
+  reported as disagreeing. The composite robustness score uses the same relative spread, so it
+  changes. Comparing two Reviewed comparison runs of the same question flags the same disagreement
+  (`relative_difference`, `disagreement`).
+- The agent calls competing graphs "stable" only when their estimates differ by at most 15% of the
+  largest (was 35%). On the Churn sample, -0.155 against -0.231 is now "moderate".
+- Report adjustment sets, instruments and front-door variables in sorted order, so the same graph
+  gives the same output in every environment.
+- Lay out sample graphs by causal order, placed so that no arrow runs behind a node. The Churn
+  sample hid `gender -> Churn` behind the `Contract` node.
+- Pin every package in `causalproject/constraints.txt`, used by the Docker image, CI and local
+  installs. Before, only Django, pandas and DoWhy were pinned, and Docker and a local install ran
+  different scipy, scikit-learn and statsmodels versions. Install with
+  `pip install -r requirements.txt -c constraints.txt`. Python 3.11 or newer is required.
+- Upgrade Django 5.1.4 to 5.2.20 (LTS) and Django REST framework 3.15.2 to 3.16.1. Django 5.1 has
+  had no security fixes since December 2025. No migration is needed.
+- Docker: `manage.py` commands run with `docker compose exec` failed because only the start-up
+  script knew the generated secret key. The backend now reads the key file from the data folder
+  when `DJANGO_SECRET_KEY` is unset, and `docker compose run --rm backend manage <command>` runs a
+  one-off command. The README documents lock recovery with Docker.
+- The browser tab is titled "aitiolin" instead of "Vite App".
+
+## 0.2.0-prototype.1 — 2026-11-30
+
+This version also contains the dated entries below, back to `0.1.0-prototype.1`.
+
+- Fix the Graph Copilot's data check. The AI-draft route checked proposed edges against the upload
+  as loaded, where categories and yes/no values are text. Such columns counted as unobserved, so the
+  coverage check rejected every edge that touched one and the edge was shown as a conflict: on the
+  Churn sample, all edges into `Churn`. The verifier now encodes text columns itself, the way the
+  estimators do, and measures coverage on the data as supplied, counting blank cells as missing.
+  Copilot confidence, status and recommended action change for data with text columns. The
+  Causality Agent's coverage figures now reflect real missing values instead of always being 100%.
+- LLM assistance works with any endpoint that speaks the OpenAI chat-completions protocol, set with
+  `OPENAI_BASE_URL`. A model server on the same machine (Ollama, LM Studio) needs no key and keeps
+  reviewed requests off the internet. The privacy panel and the review dialog name the destination
+  and its address; credentials embedded in a URL are never shown. `store=false` is sent to the
+  OpenAI API only. Replies with text or a code fence around the JSON are accepted.
+  `OPENAI_TIMEOUT_SECONDS` raises the 30-second limit for slow local models.
+- **Breaking:** `OPENAI_MODEL` no longer defaults to `gpt-4o-mini`. LLM assistance is unavailable
+  until a model is named; installations that set only `OPENAI_API_KEY` must add `OPENAI_MODEL`.
+- One-command start with Docker: `docker compose up --build`, then `http://localhost:8080`. The
+  backend runs behind gunicorn as a non-root user, the built frontend behind nginx, published on
+  `127.0.0.1` only. Data lives in a volume, a secret key is generated on first start, and a second
+  container removes expired sessions hourly. `AITIOLIN_DATA_DIR` sets where the database, uploads
+  and logs are kept. CI builds the images, starts the stack and smoke-tests it.
+
+## Time-series windows, safer defaults and documentation fixes — 2026-11-15
+
+- Fix time-series windows. Rows were sorted by entity and then cut by position, so with more than
+  one entity a "window" held some entities' whole history instead of a period of time, and its start
+  and end dates were wrong. Windows are now consecutive periods shared by all entities, each with about
+  the same number of distinct timestamps. Lags are taken over each entity's full history, so a window
+  keeps the earlier source values its first targets depend on. Results for multi-entity data change.
+  The response reports the number of windows formed, the number requested, and a diagnostic when
+  there are fewer distinct timestamps than requested windows.
+- `DJANGO_DEBUG` now defaults to off. With debug off, the backend refuses to start until a
+  `DJANGO_SECRET_KEY` is set. `.env.example` still turns debug on for local development; existing
+  local `.env` files without `DJANGO_DEBUG=True` need that line added.
+- Fix stale `CausalGUI/` paths, hard-coded local paths and the claim that `.env` already exists in
+  the READMEs.
+- Remove `website/`. The aitiolin.io pages, including the former technical methods page, are kept
+  outside this repository; the README links to the published methods guide instead.
+
+## Upgrade safety, draft prereleases and scheduled cleanup — 2026-09-22
+
+- Migration `0010_workspace_models` now carries rows over from the tables of the former `p0` app
+  before dropping them, so an installation that ran the 15–17 September version keeps its sessions,
+  ownership links, tracked files and run records. Fresh installations are unaffected. A migration
+  test covers the copy.
+- Restore the draft-prerelease job that was lost when `.github/` was untracked: a tag matching
+  `VERSION` builds a source archive and creates a draft prerelease after the checks pass.
+- Add `scripts/schedule_purge_sessions.ps1`, which registers the hourly `purge_sessions` Task
+  Scheduler job on Windows.
+
 ## Consolidation — 2026-09-17
 
 Structure only; no behaviour change. All five comparison estimators and the legacy estimator return

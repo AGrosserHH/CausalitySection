@@ -56,6 +56,7 @@ class CausalInferenceResponseSerializer(serializers.Serializer):
     method_name = serializers.CharField()
     graph_image = serializers.CharField()
     estimand_string = serializers.CharField()
+    variable_coding = serializers.ListField(child=serializers.DictField(), default=list)
 
 
 class OpenAISuggestEdgesRequestSerializer(serializers.Serializer):
@@ -133,6 +134,7 @@ class AssessQueryResponseSerializer(serializers.Serializer):
     treatment_variation = serializers.FloatField(required=False, allow_null=True)
     outcome_variation = serializers.FloatField(required=False, allow_null=True)
     graph_issues = serializers.ListField(child=serializers.CharField(), default=list)
+    causal_paths = serializers.ListField(child=serializers.CharField(), default=list)
     open_backdoor_paths = serializers.ListField(child=serializers.CharField(), default=list)
     blocked_paths = serializers.ListField(child=serializers.CharField(), default=list)
     admissibility_checklist = serializers.ListField(child=serializers.DictField(), default=list)
@@ -180,6 +182,9 @@ class EstimatorComparisonItemSerializer(serializers.Serializer):
     method_name = serializers.CharField()
     estimated_effect = serializers.FloatField(required=False, allow_null=True)
     error = serializers.CharField(required=False, allow_blank=True)
+    # ok, error, or not_applicable (the method does not fit this treatment; see note)
+    status = serializers.CharField(required=False, allow_blank=True, default="")
+    note = serializers.CharField(required=False, allow_blank=True, default="")
 
 
 class RefutationItemSerializer(serializers.Serializer):
@@ -199,6 +204,7 @@ class RobustnessDashboardResponseSerializer(serializers.Serializer):
     diagnostics = serializers.ListField(child=serializers.DictField(), default=list)
     sensitivity_points = serializers.ListField(child=serializers.DictField(), default=list)
     robustness_score = serializers.FloatField(required=False, allow_null=True)
+    variable_coding = serializers.ListField(child=serializers.DictField(), default=list)
 
 
 class WhatIfRequestSerializer(serializers.Serializer):
@@ -351,17 +357,19 @@ class TimeSeriesEdgeStabilitySerializer(serializers.Serializer):
     source = serializers.CharField()
     target = serializers.CharField()
     best_lag = serializers.IntegerField(required=False, allow_null=True)
-    mean_strength = serializers.FloatField()
-    stability = serializers.FloatField()
-    direction_consistency = serializers.FloatField()
-    window_strengths = serializers.ListField(child=serializers.FloatField(), default=list)
+    # Null where too few windows held enough observations: no evidence is not zero association.
+    mean_strength = serializers.FloatField(allow_null=True)
+    stability = serializers.FloatField(allow_null=True)
+    direction_consistency = serializers.FloatField(allow_null=True)
+    window_strengths = serializers.ListField(child=serializers.FloatField(allow_null=True), default=list)
+    valid_windows = serializers.IntegerField(required=False, default=0)
     status = serializers.CharField()
 
 
 class DynamicGraphEdgeSerializer(serializers.Serializer):
     source = serializers.CharField()
     target = serializers.CharField()
-    strength = serializers.FloatField()
+    strength = serializers.FloatField(allow_null=True)
     best_lag = serializers.IntegerField(required=False, allow_null=True)
     status = serializers.CharField()
 
@@ -378,6 +386,7 @@ class TimeSeriesAnalysisResponseSerializer(serializers.Serializer):
     time_column = serializers.CharField()
     entity_column = serializers.CharField(required=False, allow_blank=True)
     window_count = serializers.IntegerField()
+    requested_window_count = serializers.IntegerField(required=False)
     max_lag = serializers.IntegerField()
     edge_stability = TimeSeriesEdgeStabilitySerializer(many=True)
     dynamic_graphs = DynamicGraphWindowSerializer(many=True)

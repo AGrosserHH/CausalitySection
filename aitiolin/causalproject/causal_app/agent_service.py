@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 from .services import (
+    association_matrix,
     build_dot_graph,
     derive_graph_hypotheses,
     get_causal_model_class,
@@ -41,6 +42,10 @@ FALSE_TOKENS = {"false", "f", "no", "n", "0", "off"}
 BOOLEAN_TOKENS = TRUE_TOKENS | FALSE_TOKENS
 
 MISSING_TEXT_TOKENS = {"", "nan", "none", "null", "na", "n/a"}
+
+# Competing graphs count as giving a "stable" estimate only when their results differ by
+# no more than this share of the largest one. A judgement call, stated in every verdict.
+STABLE_RELATIVE_SPREAD = 0.15
 
 
 def _normalized_text_series(series: pd.Series) -> pd.Series:
@@ -629,8 +634,9 @@ def heuristic_edge_proposals(
     if len(usable) < 2:
         return []
 
-    processed = preprocess_data_frame_for_causal(data_frame[usable])
-    corr = processed.corr().abs()
+    # Pearson correlation for numbers, the correlation ratio or Cramér's V where categories
+    # are involved: the ranking must not change when a category is renamed.
+    corr = association_matrix(data_frame[usable])
     outcome_names = {item["name"] for item in outcome_candidates}
     column_order = {name: index for index, name in enumerate(usable)}
 
@@ -659,7 +665,7 @@ def heuristic_edge_proposals(
                 "target": target,
                 "directed": True,
                 "reason": (
-                    f"Strong association (|r| = {value:.2f}); direction is a heuristic "
+                    f"Strong association ({value:.2f}); direction is a heuristic "
                     "(toward the outcome, else column order) - review before accepting."
                 ),
             }
@@ -801,8 +807,9 @@ def check_identifiability(
 
     result["identifiable"] = True
     try:
-        result["adjustment_set"] = list(identified.get_backdoor_variables() or [])
-        result["iv_candidates"] = list(identified.get_instrumental_variables() or [])
+        # Sorted, so the same graph always reports its sets in the same order.
+        result["adjustment_set"] = sorted(identified.get_backdoor_variables() or [])
+        result["iv_candidates"] = sorted(identified.get_instrumental_variables() or [])
     except Exception:
         pass
     result["note"] = "Effect is identifiable from the proposed graph."
@@ -879,7 +886,8 @@ def suggest_causal_model(
         reasoning = " ".join(reasoning_sentences)
 
     processed = preprocess_data_frame_for_causal(data_frame)
-    verified_edges = verify_proposed_edges(processed, proposed_edges)
+    # The verifier encodes the frame itself; the frame as loaded lets it report real coverage.
+    verified_edges = verify_proposed_edges(data_frame, proposed_edges)
     variable_names = [str(name) for name in data_frame.columns]
     hypotheses = derive_graph_hypotheses(variable_names, verified_edges)
 
@@ -1058,21 +1066,24 @@ def compare_model_variants(
         stability["same_sign"] = same_sign
 
         effects_text = ", ".join(f"{value:.4f}" for value in effects)
-        if same_sign and relative_spread <= 0.35:
+        stability["stable_threshold"] = STABLE_RELATIVE_SPREAD
+        if same_sign and relative_spread <= STABLE_RELATIVE_SPREAD:
             stability["verdict"] = "stable"
             stability["summary"] = (
                 f"The estimated effect is stable across {len(effects)} competing model structures "
                 f"({effects_text}): every variant agrees on the direction and the estimates differ by "
-                f"at most {relative_spread:.0%} of the largest magnitude. This is meaningful evidence "
-                "that the conclusion does not hinge on the exact graph you drew."
+                f"at most {relative_spread:.0%} of the largest magnitude, within the "
+                f"{STABLE_RELATIVE_SPREAD:.0%} this check allows. The conclusion does not hinge on "
+                "which of these graphs is assumed; all of them could still share a missing confounder."
             )
         elif same_sign:
             stability["verdict"] = "moderate"
             stability["summary"] = (
                 f"All {len(effects)} model variants agree on the direction of the effect "
-                f"({effects_text}), but the magnitude varies by {relative_spread:.0%}. The sign of the "
-                "conclusion is trustworthy; quote the size of the effect with a caveat about model "
-                "dependence."
+                f"({effects_text}), but its size depends on the graph: the estimates differ by "
+                f"{relative_spread:.0%} of the largest magnitude, more than the "
+                f"{STABLE_RELATIVE_SPREAD:.0%} this check allows for 'stable'. Report the direction; "
+                "quote the size as a range across the variants, not as one number."
             )
         else:
             stability["verdict"] = "unstable"

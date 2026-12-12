@@ -40,7 +40,9 @@ class CausalApiTests(APITestCase):
 	def setUp(self):
 		self.client.credentials(HTTP_X_AITIOLIN_SESSION="ab" * 32, HTTP_X_AITIOLIN_LLM_MODE="review")
 		self.temp_media = tempfile.mkdtemp(prefix="causal_test_media_")
-		self.override = override_settings(MEDIA_ROOT=self.temp_media)
+		# Pin the LLM endpoint so a local model server named in a developer's .env does not
+		# count as configured in the tests that clear the key.
+		self.override = override_settings(MEDIA_ROOT=self.temp_media, OPENAI_BASE_URL="https://api.openai.com/v1")
 		self.override.enable()
 
 	def tearDown(self):
@@ -238,7 +240,7 @@ class CausalApiTests(APITestCase):
 			}
 		],
 	)
-	@override_settings(OPENAI_API_KEY="test-key")
+	@override_settings(OPENAI_API_KEY="test-key", OPENAI_MODEL="test-model")
 	def test_openai_suggest_edges_success(self, _mock_suggestions):
 		response = self.client.post(
 			"/api/openai/suggest_edges/",
@@ -394,7 +396,7 @@ class CausalApiTests(APITestCase):
 			}
 		],
 	)
-	@override_settings(OPENAI_API_KEY="test-key")
+	@override_settings(OPENAI_API_KEY="test-key", OPENAI_MODEL="test-model")
 	def test_openai_draft_graph_success(self, _mock_suggestions):
 		response_data = self.upload_sample_csv()
 		graph_id = response_data["graph_id"]
@@ -417,6 +419,35 @@ class CausalApiTests(APITestCase):
 		self.assertIn("recommended_action", response.data["edges"][0])
 		self.assertIn("summary", response.data)
 		self.assertIn("confounder_candidates", response.data)
+
+	@patch(
+		"causal_app.views.suggest_edges_with_openai",
+		return_value=[{"source": "plan", "target": "churned", "directed": True, "reason": "Plan may affect churn"}],
+	)
+	@override_settings(OPENAI_API_KEY="test-key", OPENAI_MODEL="test-model")
+	def test_openai_draft_graph_checks_text_columns_against_the_data(self, _mock_suggestions):
+		# Both columns are text in the upload. They used to count as unobserved, which
+		# rejected the coverage check and marked every such edge as a conflict.
+		rows = ["plan,churned,tenure"]
+		for index in range(12):
+			long_plan = index % 2 == 0
+			churned = "no" if long_plan or index == 3 else "yes"
+			rows.append(f"{'two-year' if long_plan else 'monthly'},{churned},{index + 1}")
+		upload_file = SimpleUploadedFile("plans.csv", "\n".join(rows).encode("utf-8"), content_type="text/csv")
+		upload = self.client.post("/api/upload_csv/", {"file": upload_file}, format="multipart")
+		self.assertEqual(upload.status_code, status.HTTP_200_OK)
+
+		response = self.client.post(
+			"/api/openai/draft_graph/", {"graph_id": upload.data["graph_id"]}, format="json",
+		)
+
+		self.assertEqual(response.status_code, status.HTTP_200_OK)
+		edge = response.data["edges"][0]
+		checks = {item["name"]: item for item in edge["verifier_breakdown"]}
+		self.assertEqual(checks["pair_coverage"]["score"], 1.0)
+		self.assertEqual(checks["pair_coverage"]["status"], "supported")
+		self.assertGreater(checks["marginal_correlation"]["score"], 0.5)
+		self.assertNotEqual(edge["verification_status"], "conflict")
 
 	@patch("causal_app.views.get_causal_model_class", return_value=_FakeCausalModel)
 	def test_robustness_dashboard_returns_enhanced_fields(self, _mock_model_class):
@@ -640,7 +671,7 @@ class CausalApiTests(APITestCase):
 			"notes": "Contract type is the most actionable lever.",
 		},
 	)
-	@override_settings(OPENAI_API_KEY="test-key")
+	@override_settings(OPENAI_API_KEY="test-key", OPENAI_MODEL="test-model")
 	def test_agent_suggest_model_with_llm(self, _mock_model):
 		response_data = self.upload_messy_csv()
 

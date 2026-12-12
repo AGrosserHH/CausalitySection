@@ -5,6 +5,9 @@ import pandas as pd
 from causal_app.analysis.engine import AnalysisError, analyze, identify, inspect_columns, validate_spec, weights
 
 DAG={'nodes':[{'name':v} for v in ['T','Y','X','Region']], 'edges':[{'source':a,'target':b} for a,b in [('X','T'),('X','Y'),('T','Y'),('Region','Y')]]}
+# Region as the only confounder, and no confounder at all, for tests of a discrete or constant propensity score.
+DAG_REGION={'nodes':[{'name':v} for v in ['T','Y','Region']],'edges':[{'source':a,'target':b} for a,b in [('Region','T'),('Region','Y'),('T','Y')]]}
+DAG_NONE={'nodes':[{'name':v} for v in ['T','Y']],'edges':[{'source':'T','target':'Y'}]}
 def data(n=1000):
     r=np.random.default_rng(142);x=r.normal(size=n);t=r.binomial(1,1/(1+np.exp(-.8*x)))
     return pd.DataFrame({'X':x,'T':t,'Y':2*t+3*x+r.normal(size=n),'Region':r.choice(['A','B','C'],n)})
@@ -69,6 +72,38 @@ class EngineTests(unittest.TestCase):
         self.assertIn('bootstrap',a['confidence_interval']['reason'])
     def test_matching_all_targets(self):
         for target in ['ATE','ATT','ATC']:self.assertEqual(analyze(data(),DAG,spec(method='propensity_score_matching',estimand=target))['target_population'],target)
+    def test_matching_does_not_depend_on_row_order(self):
+        # A discrete propensity score: with Region alone only three scores exist, so nearly every
+        # match is a tie. Picking one tied observation let the row order decide the estimate.
+        f=data();s=spec(method='propensity_score_matching',covariates=[{'name':'Region','kind':'nominal','reference':'A'}])
+        reference=analyze(f,DAG_REGION,s)
+        for seed in (4,8,15):
+            shuffled=f.sample(frac=1,random_state=seed).reset_index(drop=True)
+            self.assertAlmostEqual(analyze(shuffled,DAG_REGION,s)['estimated_effect'],reference['estimated_effect'],places=9)
+        details=reference['method_details'];self.assertEqual(details['distinct_propensity_scores'],3)
+        self.assertEqual(details['matches_with_ties'],details['matches_made'])
+        self.assertTrue(any('ties' in w for w in reference['warnings']))
+    def test_tied_matching_compares_within_groups_of_equal_score(self):
+        # Sharing every tie equally is exact stratification on the score: here, on Region.
+        f=data();s=spec(method='propensity_score_matching',covariates=[{'name':'Region','kind':'nominal','reference':'A'}])
+        by_region=f.groupby('Region').apply(lambda g:g.loc[g['T']==1,'Y'].mean()-g.loc[g['T']==0,'Y'].mean(),include_groups=False)
+        expected=float((by_region*f.groupby('Region').size()/len(f)).sum())
+        self.assertAlmostEqual(analyze(f,DAG_REGION,s)['estimated_effect'],expected,places=9)
+    def test_matching_with_continuous_scores_reports_the_controls_used(self):
+        a=analyze(data(),DAG,spec(method='propensity_score_matching',estimand='ATT'))
+        details=a['method_details'];self.assertEqual(details['matches_with_ties'],0)
+        self.assertEqual(details['matches_made'],a['sample']['treated'])
+        self.assertLessEqual(details['controls_used_as_matches'],details['controls_available'])
+        self.assertNotIn('treated_used_as_matches',details)
+    def test_matching_without_adjustment_variables_is_rejected(self):
+        with self.assertRaisesRegex(AnalysisError,'nothing to match on') as caught:
+            analyze(data(),DAG_NONE,spec(method='propensity_score_matching',covariates=[]))
+        self.assertEqual(caught.exception.code,'unsupported_configuration')
+        # Weighting without adjustment variables is allowed, and says what it then is.
+        a=analyze(data(),DAG_NONE,spec(method='propensity_score_weighting',covariates=[],uncertainty='none'))
+        b=analyze(data(),DAG_NONE,spec(method='descriptive_difference',covariates=[]))
+        self.assertAlmostEqual(a['estimated_effect'],b['estimated_effect'],places=9)
+        self.assertTrue(any('unadjusted difference' in w for w in a['warnings']))
     def test_poor_overlap_despite_treatment_variation(self):
         f=data();f['T']=(f.X>0).astype(int);a=analyze(f,DAG,spec())
         self.assertEqual(a['diagnostics']['status'],'warning');self.assertGreater(a['diagnostics']['outside_common_range_fraction'],.9)

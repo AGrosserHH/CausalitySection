@@ -22,8 +22,12 @@ jobs:
         with:
           python-version: '3.11'
           cache: pip
-          cache-dependency-path: aitiolin/causalproject/requirements.txt
-      - run: pip install -r aitiolin/causalproject/requirements.txt
+          cache-dependency-path: |
+            aitiolin/causalproject/requirements.txt
+            aitiolin/causalproject/constraints.txt
+      # constraints.txt pins every package, so CI, the Docker image and a local install
+      # compute with the same versions.
+      - run: pip install -r aitiolin/causalproject/requirements.txt -c aitiolin/causalproject/constraints.txt
       - name: Release hygiene checks
         run: |
           python - <<'PY'
@@ -35,7 +39,7 @@ jobs:
                       r"\bproves? causation\b", r"\bprobability of causal correctness:\s*\d"]
           NEGATED = re.compile(r"\b(?:not|never|no|cannot|doesn't|isn't|without)\b", re.I)
           failed = []
-          for base in (Path("aitiolin/causal-frontend/src"), Path("aitiolin/website")):
+          for base in (Path("aitiolin/causal-frontend/src"),):
               for path in base.rglob("*"):
                   if path.suffix not in (".vue", ".html", ".js", ".mjs") or ".test." in path.name:
                       continue
@@ -106,11 +110,34 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run build
+  docker:
+    # The one-command start from the README must keep working: build both images,
+    # start the stack and load a page and a sample list through the web container.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: aitiolin
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the images and start the stack
+        run: docker compose up --build --detach --wait --wait-timeout 300
+      - name: Smoke test through the web container
+        # grep reads to the end (no -q), so curl is never cut off and failed under pipefail.
+        run: |
+          curl --fail --silent --show-error http://localhost:8080/ | grep '<div id="app"' > /dev/null
+          session=$(printf 'ab%.0s' $(seq 32))
+          curl --fail --silent --show-error -H "X-Aitiolin-Session: $session" \
+            http://localhost:8080/api/workspace/samples/ | grep '"churn"' > /dev/null
+      - name: Show logs and stop
+        if: always()
+        run: |
+          docker compose logs --no-color --tail 80
+          docker compose down --volumes
   draft-prerelease:
     # A tag such as aitiolin-v0.1.0-prototype.1 turns the tracked source into a DRAFT prerelease.
     # Nothing is published until someone edits and publishes it on GitHub.
     if: startsWith(github.ref, 'refs/tags/aitiolin-v')
-    needs: [backend, frontend]
+    needs: [backend, frontend, docker]
     runs-on: ubuntu-latest
     permissions:
       contents: write

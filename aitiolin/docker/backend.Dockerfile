@@ -10,8 +10,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app/causalproject
 
-COPY causalproject/requirements.txt ./requirements.txt
-RUN pip install --no-cache-dir -r requirements.txt gunicorn==23.0.0
+# constraints.txt pins every package, including the ones requirements.txt leaves open,
+# so this image, CI and a local install compute with the same versions.
+COPY causalproject/requirements.txt causalproject/constraints.txt ./
+RUN pip install --no-cache-dir -r requirements.txt gunicorn -c constraints.txt
 
 # The backend reads these next to the project folder: the version, the bundled
 # samples and the frontend lockfile whose hash is recorded in run bundles.

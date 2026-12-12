@@ -17,6 +17,7 @@ from rest_framework.decorators import api_view, parser_classes
 from rest_framework.parsers import MultiPartParser, FormParser
 
 from causal_app.models import CausalEdge, CausalGraph, Variable
+from causal_app.services import canvas_positions
 from .core import LIMITATIONS, contained_path, json_ready, make_bundle
 from .guard import reply, request_payload
 from .llm import llm_configured, llm_destination, llm_problem
@@ -72,8 +73,7 @@ def create_graph(request, content, title, sample=None):
                 for source, target in sample["edges"]:
                     CausalEdge.objects.create(graph=graph, source=variables_by_name[source],
                                              target=variables_by_name[target], directed=True)
-                graph.node_positions = {name: {"x": 120 + i % 3 * 220, "y": 100 + i // 3 * 180}
-                                        for i, name in enumerate(sorted(required))}
+                graph.node_positions = canvas_positions(sample["edges"])
                 graph.save(update_fields=["node_positions"])
             payload = {"graph_id": graph.pk, "graph_name": graph.name,
                 "variables": [{"id": v.pk, "name": v.name} for v in graph.variables.order_by("id")],

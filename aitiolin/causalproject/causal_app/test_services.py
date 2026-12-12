@@ -3,17 +3,31 @@
 Every API test patches estimate_effect, so without this module nothing executes its body.
 No database is needed.
 """
+import json
 from pathlib import Path
 
+from unittest.mock import patch
+
+import networkx as nx
 import numpy as np
 import pandas as pd
 from django.test import SimpleTestCase
+from scipy.stats import chi2_contingency
 
+from .agent_service import compare_model_variants
 from .services import (
     analyze_time_series_graph,
+    arrow_clearance,
+    association_matrix,
+    build_admissibility_summary,
     build_dot_graph,
+    canvas_positions,
     estimate_effect,
+    pair_association,
     preprocess_data_frame_for_causal,
+    run_estimator_comparison,
+    summarize_robustness,
+    variable_coding_notes,
     verify_proposed_edges,
 )
 
@@ -91,11 +105,76 @@ class TimeSeriesWindowTests(SimpleTestCase):
         # Three timestamps per window. The first window has no earlier source
         # value for its first target, leaving two pairs: too few to correlate.
         self.assertIsNone(first["best_lag"])
+        self.assertIsNone(first["strength"])
+        self.assertEqual(first["status"], "insufficient_evidence")
         # Later windows pair their first target with the previous window's
         # source value, keeping all three pairs and the exact one-step relation.
         for edge in later:
             self.assertEqual(edge["best_lag"], 1)
             self.assertAlmostEqual(edge["strength"], 1.0, places=4)
+
+    def test_a_window_without_enough_observations_is_not_an_association_of_zero(self):
+        # Same data: a perfect one-step relation in the two windows that can be measured.
+        # Counting the unmeasurable first window as 0.0 gave strength 0.67, stability 0.29
+        # and the verdict "weak".
+        result = analyze_time_series_graph(
+            self.panel(["u1", "u2"], 9), [("A", "B")],
+            time_column="timestamp", entity_column="entity", window_count=3, max_lag=2,
+        )
+        edge = result["edge_stability"][0]
+        self.assertEqual(edge["window_strengths"], [None, 1.0, 1.0])
+        self.assertEqual(edge["valid_windows"], 2)
+        self.assertAlmostEqual(edge["mean_strength"], 1.0, places=4)
+        self.assertAlmostEqual(edge["stability"], 1.0, places=4)
+        self.assertEqual(edge["status"], "supported")
+        evidence = next(d for d in result["diagnostics"] if d["label"] == "Edges with enough evidence")
+        self.assertEqual((evidence["value"], evidence["status"]), ("1 of 1", "good"))
+        self.assertIn("2 of 3 windows", result["temporal_hints"][("A", "B")]["details"])
+
+    def test_nothing_measurable_gives_no_stability_and_no_verdict(self):
+        # Two timestamps per window: never three lagged pairs. This used to report a
+        # stability of 1.0 next to the status "rejected".
+        result = analyze_time_series_graph(
+            self.panel(["u1", "u2"], 6), [("A", "B")],
+            time_column="timestamp", entity_column="entity", window_count=3, max_lag=1,
+        )
+        edge = result["edge_stability"][0]
+        self.assertEqual(edge["window_strengths"], [None, None, None])
+        self.assertIsNone(edge["mean_strength"])
+        self.assertIsNone(edge["stability"])
+        self.assertEqual(edge["status"], "insufficient_evidence")
+        self.assertEqual(result["temporal_hints"], {})
+        evidence = next(d for d in result["diagnostics"] if d["label"] == "Edges with enough evidence")
+        self.assertEqual((evidence["value"], evidence["status"]), ("0 of 1", "watch"))
+
+    def test_one_measurable_window_cannot_show_stability(self):
+        # One entity, six timestamps, two windows of three. The first window keeps two lagged
+        # pairs, the second three: one measurable window, and nothing to compare it with.
+        result = analyze_time_series_graph(
+            self.panel(["u1"], 6), [("A", "B")],
+            time_column="timestamp", entity_column="entity", window_count=2, max_lag=1,
+        )
+        edge = result["edge_stability"][0]
+        self.assertEqual(edge["window_strengths"], [None, 1.0])
+        self.assertEqual(edge["valid_windows"], 1)
+        self.assertAlmostEqual(edge["mean_strength"], 1.0, places=4)
+        self.assertIsNone(edge["stability"])
+        self.assertEqual(edge["status"], "insufficient_evidence")
+        self.assertEqual(result["temporal_hints"], {})
+
+    def test_a_measured_association_of_zero_is_kept_as_zero(self):
+        # Source and target unrelated by construction in every window: measured, and weak
+        # or rejected, but not "insufficient".
+        frame = self.panel(["u1", "u2", "u3", "u4"], 24)
+        rng = np.random.default_rng(3)
+        frame["B"] = rng.normal(size=len(frame))
+        result = analyze_time_series_graph(
+            frame, [("A", "B")], time_column="timestamp", entity_column="entity", window_count=3, max_lag=1,
+        )
+        edge = result["edge_stability"][0]
+        self.assertEqual(edge["valid_windows"], 3)
+        self.assertNotEqual(edge["status"], "insufficient_evidence")
+        self.assertTrue(all(value is not None for value in edge["window_strengths"]))
 
     def test_unparsable_timestamps_are_left_out(self):
         frame = self.panel(["u1", "u2"], 12)
@@ -144,11 +223,337 @@ class EdgeVerifierTextColumnTests(SimpleTestCase):
     def test_a_raw_frame_scores_like_an_encoded_one(self):
         _, raw = self.checks(self.churn, "tenure", "Churn")
         _, encoded = self.checks(preprocess_data_frame_for_causal(self.churn), "tenure", "Churn")
-        for name in ("marginal_correlation", "partial_correlation"):
-            self.assertAlmostEqual(raw[name]["score"], encoded[name]["score"])
+        self.assertAlmostEqual(raw["marginal_correlation"]["score"], encoded["marginal_correlation"]["score"])
+        # With the upload as loaded, the verifier can tell an identifier from a quantity and
+        # does not "control for" customerID; an already encoded frame hides that difference.
+        self.assertEqual(raw["partial_correlation"]["controls"], ["gender", "SeniorCitizen", "Partner"])
+        self.assertIn("customerID", encoded["partial_correlation"]["controls"])
 
     def test_coverage_counts_blank_text_as_missing(self):
         blanks = int((self.churn["TotalCharges"].astype(str).str.strip() == "").sum())
         self.assertGreater(blanks, 0)
         _, checks = self.checks(self.churn, "TotalCharges", "Churn")
         self.assertAlmostEqual(checks["pair_coverage"]["score"], 1 - blanks / len(self.churn))
+
+
+class AssociationMeasureTests(SimpleTestCase):
+    """What the edge checks measure must not depend on what categories are called."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.churn = pd.read_csv(Path(__file__).resolve().parents[2] / "Churn.csv")
+        cls.encoded = preprocess_data_frame_for_causal(cls.churn)
+
+    @staticmethod
+    def three_groups():
+        # The outcome is 0 in the first group and 1 in the other two. Coded 0/1/2 in
+        # alphabetical order this gave |r| = 0.87; renaming the odd group so that it sorts
+        # into the middle gave 0.00 for the same data.
+        return pd.DataFrame({
+            "group": np.repeat(["alpha", "beta", "gamma"], 40),
+            "y": np.r_[np.zeros(40), np.ones(80)],
+            "other": np.tile([0.0, 1.0, 2.0, 3.0], 30),
+        })
+
+    def test_renaming_a_category_does_not_change_the_copilot_verdict(self):
+        frame = self.three_groups()
+        renamed = frame.assign(group=frame["group"].replace({"alpha": "bravo"}))
+        proposal = [{"source": "group", "target": "y", "reason": "test"}]
+        first, second = verify_proposed_edges(frame, proposal)[0], verify_proposed_edges(renamed, proposal)[0]
+        scores = lambda edge: {item["name"]: item["score"] for item in edge["verifier_breakdown"]}
+        for name in ("marginal_correlation", "partial_correlation"):
+            self.assertAlmostEqual(scores(first)[name], scores(second)[name], places=9)
+        self.assertAlmostEqual(scores(first)["marginal_correlation"], 1.0, places=9)  # the group decides y
+        self.assertEqual(first["recommended_action"], second["recommended_action"])
+        self.assertEqual(first["verification_status"], second["verification_status"])
+        self.assertEqual(first["confidence"], second["confidence"])
+
+    def test_each_measure_matches_its_textbook_definition(self):
+        frame, encoded = self.churn, self.encoded
+        score, metric, _ = pair_association(frame, encoded, "tenure", "MonthlyCharges")
+        self.assertEqual(metric, "abs_pearson")
+        self.assertAlmostEqual(score, abs(np.corrcoef(encoded["tenure"], encoded["MonthlyCharges"])[0, 1]), places=9)
+        # A yes/no column against a number: the point-biserial correlation.
+        score, metric, _ = pair_association(frame, encoded, "tenure", "Churn")
+        self.assertAlmostEqual(score, abs(np.corrcoef(encoded["tenure"], encoded["Churn"])[0, 1]), places=9)
+        # Categories against a number: the correlation ratio.
+        groups = frame.groupby("Contract")["tenure"]
+        between = (groups.size() * (groups.mean() - frame["tenure"].mean()) ** 2).sum()
+        ratio = float(np.sqrt(between / ((frame["tenure"] - frame["tenure"].mean()) ** 2).sum()))
+        score, metric, _ = pair_association(frame, encoded, "Contract", "tenure")
+        self.assertEqual(metric, "correlation_ratio")
+        self.assertAlmostEqual(score, ratio, places=9)
+        # Two sets of categories: Cramer's V from the chi-square statistic.
+        table = pd.crosstab(frame["Contract"], frame["PaymentMethod"])
+        chi_square = chi2_contingency(table, correction=False)[0]
+        score, metric, _ = pair_association(frame, encoded, "Contract", "PaymentMethod")
+        self.assertEqual(metric, "cramers_v")
+        self.assertAlmostEqual(score, float(np.sqrt(chi_square / (len(frame) * (min(table.shape) - 1)))), places=9)
+
+    def test_partial_association_of_numbers_is_the_partial_correlation(self):
+        rng = np.random.default_rng(5)
+        z = rng.normal(size=400)
+        frame = pd.DataFrame({"x": z + rng.normal(size=400), "y": z + rng.normal(size=400), "z": z})
+        residual = lambda name: frame[name] - np.polyval(np.polyfit(frame["z"], frame[name], 1), frame["z"])
+        expected = abs(np.corrcoef(residual("x"), residual("y"))[0, 1])
+        score, _, controls = pair_association(frame, preprocess_data_frame_for_causal(frame), "x", "y", ["z"])
+        self.assertEqual(controls, ["z"])
+        self.assertAlmostEqual(score, expected, places=9)
+
+    def test_a_category_used_as_a_control_is_label_independent_too(self):
+        frame = self.three_groups().assign(x=np.tile([0.0, 1.0, 0.0, 2.0, 1.0], 24))
+        frame["y"] = frame["y"] + 0.5 * frame["x"]
+        renamed = frame.assign(group=frame["group"].replace({"alpha": "bravo"}))
+        first = pair_association(frame, preprocess_data_frame_for_causal(frame), "x", "y", ["group"])[0]
+        second = pair_association(renamed, preprocess_data_frame_for_causal(renamed), "x", "y", ["group"])[0]
+        self.assertAlmostEqual(first, second, places=9)
+
+    def test_identifier_like_text_is_not_assessed_as_a_quantity(self):
+        score, metric, _ = pair_association(self.churn, self.encoded, "customerID", "Churn")
+        self.assertIsNone(score)
+        self.assertEqual(metric, "not_assessed")
+        edge = verify_proposed_edges(self.churn, [{"source": "customerID", "target": "Churn", "reason": "test"}])[0]
+        check = next(item for item in edge["verifier_breakdown"] if item["name"] == "marginal_correlation")
+        self.assertIsNone(check["score"])
+        self.assertIn("Not assessed", check["details"])
+
+    def test_the_pairwise_ranking_is_label_independent(self):
+        frame = self.three_groups()
+        renamed = frame.assign(group=frame["group"].replace({"alpha": "bravo"}))
+        first, second = association_matrix(frame), association_matrix(renamed)
+        self.assertAlmostEqual(first.at["group", "y"], second.at["group", "y"], places=9)
+        self.assertAlmostEqual(first.at["group", "y"], first.at["y", "group"], places=12)
+
+
+class _Estimand:
+    def __init__(self, backdoor):
+        self._backdoor = backdoor
+
+    def get_backdoor_variables(self):
+        return self._backdoor
+
+
+class BackdoorPathTests(SimpleTestCase):
+    """Only non-causal paths need blocking, and a collider blocks until it is adjusted for."""
+
+    @staticmethod
+    def summary(edges, adjustment, treatment="T", outcome="Y"):
+        graph = nx.DiGraph(edges)
+        frame = pd.DataFrame({name: np.arange(6, dtype=float) for name in graph.nodes})
+        result = build_admissibility_summary(graph, _Estimand(adjustment), treatment, outcome, frame)
+        review = next(item for item in result["admissibility_checklist"] if item["label"] == "Backdoor path review")
+        return result, review["status"]
+
+    def test_direct_effect_is_a_causal_path_not_a_backdoor_path(self):
+        result, status = self.summary([("T", "Y")], [])
+        self.assertEqual(result["causal_paths"], ["T -> Y"])
+        self.assertEqual(result["open_backdoor_paths"], [])
+        self.assertEqual(status, "pass")
+
+    def test_confounder_path_is_open_until_adjusted_for(self):
+        edges = [("C", "T"), ("C", "Y"), ("T", "Y")]
+        result, status = self.summary(edges, [])
+        self.assertEqual(result["open_backdoor_paths"], ["T <- C -> Y"])
+        self.assertEqual(result["minimal_adjustment_sets"], [["C"]])
+        self.assertEqual(status, "warn")
+        result, status = self.summary(edges, ["C"])
+        self.assertEqual(result["blocked_paths"], ["T <- C -> Y"])
+        self.assertEqual(result["open_backdoor_paths"], [])
+        self.assertEqual(status, "pass")
+
+    def test_mediated_effect_is_causal_and_adjusting_for_the_mediator_is_flagged(self):
+        edges = [("T", "M"), ("M", "Y")]
+        result, status = self.summary(edges, [])
+        self.assertEqual(result["causal_paths"], ["T -> M -> Y"])
+        self.assertEqual(status, "pass")
+        result, status = self.summary(edges, ["M"])
+        self.assertEqual(status, "warn")
+        self.assertTrue(any("caused by the treatment" in issue for issue in result["graph_issues"]))
+
+    def test_collider_keeps_a_path_closed_until_it_is_adjusted_for(self):
+        # T <- A -> M <- B -> Y: M is a collider, so this backdoor path is closed as drawn.
+        edges = [("A", "T"), ("A", "M"), ("B", "M"), ("B", "Y"), ("T", "Y")]
+        result, status = self.summary(edges, [])
+        self.assertEqual(result["blocked_paths"], ["T <- A -> M <- B -> Y"])
+        self.assertEqual(result["minimal_adjustment_sets"], [[]])
+        self.assertEqual(status, "pass")
+        result, status = self.summary(edges, ["M"])
+        self.assertEqual(result["open_backdoor_paths"], ["T <- A -> M <- B -> Y"])
+        self.assertEqual(status, "warn")
+
+    def test_adjusting_for_a_descendant_of_a_collider_opens_the_path_too(self):
+        edges = [("A", "T"), ("A", "M"), ("B", "M"), ("B", "Y"), ("M", "D"), ("T", "Y")]
+        result, status = self.summary(edges, ["D"])
+        self.assertEqual(result["open_backdoor_paths"], ["T <- A -> M <- B -> Y"])
+        self.assertEqual(status, "warn")
+
+    def test_bundled_churn_graph_passes_with_its_adjustment_set(self):
+        edges = [("tenure", "Contract"), ("tenure", "Churn"), ("gender", "Contract"),
+                 ("gender", "Churn"), ("Contract", "Churn")]
+        result, status = self.summary(edges, ["tenure", "gender"], "Contract", "Churn")
+        self.assertEqual(result["causal_paths"], ["Contract -> Churn"])
+        self.assertEqual(result["open_backdoor_paths"], [])
+        self.assertEqual(result["blocked_paths"],
+                         ["Contract <- gender -> Churn", "Contract <- tenure -> Churn"])
+        self.assertEqual(status, "pass")
+
+    def test_a_cycle_fails_the_review_instead_of_guessing(self):
+        result, status = self.summary([("T", "Y"), ("Y", "T")], [])
+        self.assertFalse(result["dag_valid"])
+        self.assertEqual(status, "fail")
+
+
+class StabilityVerdictTests(SimpleTestCase):
+    """'Stable' is reserved for estimates that agree in size, not only in direction."""
+
+    EDGES = [("C", "T"), ("C", "Y"), ("T", "Y")]  # yields two variants: canvas and minimal
+
+    def verdict(self, *effects):
+        results = [{"estimated_effect": value, "method_name": "test"} for value in effects]
+        frame = pd.DataFrame({"C": [0.0, 1.0], "T": [0.0, 1.0], "Y": [0.0, 1.0]})
+        with patch("causal_app.services.estimate_effect", side_effect=results):
+            return compare_model_variants(frame, self.EDGES, "T", "Y")["stability"]
+
+    def test_close_estimates_are_stable(self):
+        stability = self.verdict(-0.150, -0.160)
+        self.assertEqual(stability["verdict"], "stable")
+        self.assertEqual(stability["stable_threshold"], 0.15)
+
+    def test_same_direction_but_a_third_apart_is_not_stable(self):
+        # The bundled Churn graph: -0.1545 adjusted, -0.2315 in the minimal model.
+        stability = self.verdict(-0.1545, -0.2315)
+        self.assertEqual(stability["verdict"], "moderate")
+        self.assertAlmostEqual(stability["relative_spread"], 0.3326, places=3)
+        self.assertIn("range", stability["summary"])
+
+    def test_a_sign_change_is_unstable(self):
+        self.assertEqual(self.verdict(-0.10, 0.10)["verdict"], "unstable")
+
+
+class VariableCodingTests(SimpleTestCase):
+    """A text column becomes numbers before estimation; the result has to say how."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.raw = pd.read_csv(Path(__file__).resolve().parents[2] / "Churn.csv")
+        cls.encoded = preprocess_data_frame_for_causal(cls.raw)
+
+    def test_three_category_treatment_is_reported_with_a_warning(self):
+        treatment, outcome = variable_coding_notes(self.raw, self.encoded, "Contract", "Churn")
+        self.assertEqual([(level["value"], level["code"]) for level in treatment["levels"]],
+                         [("Month-to-month", 0.0), ("One year", 1.0), ("Two year", 2.0)])
+        self.assertEqual(treatment["severity"], "warning")
+        self.assertIn("equally far apart", treatment["message"])
+        self.assertIn("Reviewed comparison", treatment["message"])
+        # A yes/no outcome is explained, not warned about.
+        self.assertEqual([(level["value"], level["code"]) for level in outcome["levels"]], [("No", 0.0), ("Yes", 1.0)])
+        self.assertEqual(outcome["severity"], "info")
+
+    def test_numeric_columns_need_no_note(self):
+        # tenure is numeric; TotalCharges is numbers written as text, with blanks.
+        self.assertEqual(variable_coding_notes(self.raw, self.encoded, "tenure", "TotalCharges"), [])
+
+    def test_two_category_treatment_names_the_comparison(self):
+        note = variable_coding_notes(self.raw, self.encoded, "gender", "tenure")[0]
+        self.assertEqual(note["severity"], "info")
+        self.assertIn("compares Male with Female", note["message"])
+
+
+class EstimatorComparisonTests(SimpleTestCase):
+    """Methods that cannot fit the treatment are set aside, and disagreement is measured
+    against the size of the effect."""
+
+    class _Model:
+        def __init__(self):
+            self.calls = []
+
+        def estimate_effect(self, _estimand, method_name):
+            self.calls.append(method_name)
+            return type("Estimate", (), {"value": -0.15})()
+
+    METHODS = ["backdoor.linear_regression", "backdoor.propensity_score_matching"]
+
+    def test_propensity_methods_are_not_applicable_to_a_three_level_treatment(self):
+        model = self._Model()
+        results = run_estimator_comparison(model, None, self.METHODS, treatment_name="Contract", treatment_values=3)
+        self.assertEqual(model.calls, ["backdoor.linear_regression"])
+        self.assertEqual([item["status"] for item in results], ["ok", "not_applicable"])
+        self.assertIn("Contract takes 3 values", results[1]["note"])
+        self.assertEqual(results[1]["error"], "")
+
+    def test_propensity_methods_run_for_a_two_level_treatment(self):
+        model = self._Model()
+        results = run_estimator_comparison(model, None, self.METHODS, treatment_name="T", treatment_values=2)
+        self.assertEqual(model.calls, self.METHODS)
+        self.assertEqual([item["status"] for item in results], ["ok", "ok"])
+
+    @staticmethod
+    def spread(*effects, not_applicable=0):
+        comparison = [{"method_name": f"m{i}", "estimated_effect": value, "error": "", "status": "ok"}
+                      for i, value in enumerate(effects)]
+        comparison += [{"method_name": f"n{i}", "estimated_effect": None, "error": "", "status": "not_applicable"}
+                       for i in range(not_applicable)]
+        diagnostics, _, score = summarize_robustness(comparison, {}, {}, effects[0])
+        return next(item for item in diagnostics if item["label"] == "Estimator spread"), score
+
+    def test_small_effects_that_differ_by_half_are_flagged(self):
+        # 0.12 apart: fine under the old absolute limit of 0.2, but a 32% disagreement.
+        item, score = self.spread(-0.26, -0.38)
+        self.assertEqual(item["status"], "watch")
+        self.assertAlmostEqual(item["relative"], 0.3158, places=3)
+        self.assertIn("disagree by 32%", item["details"])
+        self.assertAlmostEqual(score, 0.6842, places=3)
+
+    def test_close_estimates_agree(self):
+        item, _ = self.spread(-0.150, -0.155)
+        self.assertEqual(item["status"], "good")
+
+    def test_a_single_estimate_cannot_show_agreement(self):
+        item, _ = self.spread(-0.15, not_applicable=2)
+        self.assertEqual(item["status"], "watch")
+        self.assertIn("no other method fits this treatment", item["details"])
+
+
+class PresetLayoutTests(SimpleTestCase):
+    """A preset graph must show every arrow: none may run behind a node it does not touch."""
+
+    NODE_RADIUS = 27  # canvas nodes are 54 px wide
+
+    def clearance(self, edges):
+        positions = canvas_positions(edges)
+        self.assertEqual(set(positions), {name for edge in edges for name in edge})
+        return arrow_clearance({name: (p["x"], p["y"]) for name, p in positions.items()}, edges)
+
+    def test_bundled_samples_show_every_arrow(self):
+        manifest = json.loads((Path(__file__).resolve().parents[2] / "examples/manifest.json").read_text(encoding="utf-8"))
+        for sample in manifest["samples"]:
+            edges = [tuple(edge) for edge in sample["edges"]]
+            with self.subTest(sample=sample["id"]):
+                self.assertGreater(self.clearance(edges), self.NODE_RADIUS + 30)
+
+    def test_the_old_grid_hid_an_arrow_behind_a_node(self):
+        # Churn, Contract and gender sat in one row, so gender -> Churn ran through Contract.
+        edges = [("tenure", "Contract"), ("tenure", "Churn"), ("gender", "Contract"),
+                 ("gender", "Churn"), ("Contract", "Churn")]
+        grid = {name: (120 + i % 3 * 220, 100 + i // 3 * 180)
+                for i, name in enumerate(sorted({n for edge in edges for n in edge}))}
+        self.assertLess(arrow_clearance(grid, edges), 1)
+
+    def test_a_shortcut_past_a_mediator_is_not_drawn_through_it(self):
+        self.assertGreater(self.clearance([("A", "B"), ("B", "C"), ("A", "C")]), self.NODE_RADIUS + 30)
+
+    def test_layout_stays_centred_when_that_already_leaves_room(self):
+        # Two confounders left, treatment and outcome on the centre line: the usual picture.
+        edges = [("tenure", "Contract"), ("tenure", "Churn"), ("gender", "Contract"),
+                 ("gender", "Churn"), ("Contract", "Churn")]
+        positions = canvas_positions(edges)
+        self.assertEqual(positions["Contract"]["y"], positions["Churn"]["y"])
+        self.assertEqual(positions["gender"]["y"] + positions["tenure"]["y"], 2 * positions["Churn"]["y"])
+        self.assertLess(positions["gender"]["x"], positions["Contract"]["x"])
+        self.assertLess(positions["Contract"]["x"], positions["Churn"]["x"])
+
+    def test_positions_are_reproducible(self):
+        edges = [("A", "B"), ("B", "C"), ("A", "C")]
+        self.assertEqual(canvas_positions(edges), canvas_positions(list(reversed(edges))))

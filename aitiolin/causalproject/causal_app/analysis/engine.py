@@ -16,14 +16,13 @@ from scipy.stats import norm, t as student_t
 import statsmodels.api as sm
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import LogisticRegression
-from sklearn.neighbors import NearestNeighbors
 from sklearn.preprocessing import StandardScaler
 
 METHODS = {
     'linear_regression': 'Linear outcome regression (standardized contrast)',
     'logistic_regression': 'Logistic outcome regression (standardized risk difference)',
     'propensity_score_weighting': 'Normalized propensity-score weighting',
-    'propensity_score_matching': 'Nearest logit-propensity matching with replacement',
+    'propensity_score_matching': 'Nearest logit-propensity matching with replacement, ties shared',
     'descriptive_difference': 'Descriptive difference in means — NOT adjusted causal estimation',
 }
 MAX_ROWS, MAX_COLUMNS, MAX_LEVELS = 100000, 80, 40
@@ -126,6 +125,10 @@ def validate_spec(supplied):
         raise AnalysisError('Treatment interactions require an outcome regression.')
     if s['method'] == 'logistic_regression' and s['outcome_kind'] != 'binary':
         raise AnalysisError('Logistic outcome regression requires a binary outcome.')
+    if s['method'] == 'propensity_score_matching' and not s['covariates']:
+        raise AnalysisError('Propensity matching needs at least one adjustment variable. Without one, every observation has the '
+                            'same propensity score and there is nothing to match on. Use an outcome regression or the '
+                            'descriptive difference.', 'unsupported_configuration')
     if s['method'] == 'descriptive_difference' and (s['covariates'] or s['estimand'] != 'ATE'):
         raise AnalysisError('Descriptive differences use no adjustment and are not ATT/ATC estimates.')
     if s['treatment_kind'] == 'continuous':
@@ -169,6 +172,15 @@ def identify(dag, treatment, outcome, adjustment):
             'adjustment_set':adjustment,'graph_validated_as_truth':False,
             'assumptions':['Appropriate graph and measurement timing.','No remaining unblocked common causes.',
                            'Well-defined treatment and no relevant interference.','Independent observations, overlap and suitable statistical specification.']}
+
+def target_rows(t, estimand):
+    """The rows an estimate is averaged over: everyone, the treated or the controls."""
+    if estimand == 'ATT':
+        return t == 1
+    if estimand == 'ATC':
+        return t == 0
+    return np.ones(len(t), bool)
+
 
 @dataclass
 class Prepared:
@@ -238,9 +250,7 @@ def prepare(frame,s):
             encoding.append({'variable':n,'kind':'one_hot','reference':ref,'categories':levels,'columns':encoded})
     x=np.column_stack(arrays) if arrays else np.empty((len(f),0))
     if x.shape[1]>MAX_COLUMNS:raise AnalysisError('Too many encoded adjustment columns.')
-    target=np.ones(len(f),bool)
-    if s['estimand']=='ATT':target=t==1
-    if s['estimand']=='ATC':target=t==0
+    target=target_rows(t,s['estimand'])
     sample={'original':original,'analysis':len(f),'target':int(target.sum()),'excluded_other_treatment_levels':other,
             'excluded_missing':missing,'treated':int(t.sum()) if s['treatment_kind']=='categorical' else None,
             'control':int((1-t).sum()) if s['treatment_kind']=='categorical' else None}
@@ -270,17 +280,72 @@ def weights(t,p,target):
     if target=='ATC':return t*(1-p)/p,1-t
     return t/p,(1-t)/(1-p)
 
-def matches(t,p,target):
-    if (p<=0).any() or (p>=1).any():raise AnalysisError('Matching cannot use propensities equal to zero or one.')
-    a,b=np.flatnonzero(t==1),np.flatnonzero(t==0);l=np.log(p/(1-p))
-    da,ia=NearestNeighbors(n_neighbors=1).fit(l[b,None]).kneighbors(l[a,None])
-    db,ib=NearestNeighbors(n_neighbors=1).fit(l[a,None]).kneighbors(l[b,None])
-    w1=np.zeros(len(t));w0=np.zeros(len(t))
-    if target in {'ATE','ATT'}:w1[a]+=1;np.add.at(w0,b[ia[:,0]],1)
-    if target in {'ATE','ATC'}:w0[b]+=1;np.add.at(w1,a[ib[:,0]],1)
-    distances=np.r_[da[:,0],db[:,0]] if target=='ATE' else da[:,0] if target=='ATT' else db[:,0]
-    return w1,w0,{'metric':'absolute logit propensity distance','replacement':True,'caliper':None,
-                  'mean_distance':float(distances.mean()),'max_distance':float(distances.max())}
+TIE_TOLERANCE = 1e-9  # logit propensities this close count as the same score
+
+
+def matched_weights(source, pool):
+    """Match every source unit to its nearest pool unit on the logit propensity.
+
+    Returns the weight each pool unit receives, each source unit's distance to its match,
+    and the number of pool units tied for nearest. Tied units share the match equally.
+    A single arbitrary pick among ties, as a plain nearest-neighbour search makes, would
+    let the order of the rows decide the estimate: with a discrete propensity score
+    (few or no adjustment variables) most matches are ties.
+    """
+    pool_order = np.argsort(pool, kind='stable')
+    ranked = pool[pool_order]
+    source = np.sort(source)  # same additions in the same order, whatever the row order
+    right = np.searchsorted(ranked, source)
+    below = ranked[np.clip(right - 1, 0, len(ranked) - 1)]
+    above = ranked[np.clip(right, 0, len(ranked) - 1)]
+    distance = np.minimum(np.abs(source - below), np.abs(source - above))
+    first = np.searchsorted(ranked, source - distance - TIE_TOLERANCE, side='left')
+    after = np.searchsorted(ranked, source + distance + TIE_TOLERANCE, side='right')
+    tied = after - first
+    steps = np.zeros(len(ranked) + 1)
+    np.add.at(steps, first, 1.0 / tied)
+    np.add.at(steps, after, -1.0 / tied)
+    share = np.cumsum(steps)[:-1]
+    share[np.abs(share) < 1e-12] = 0.0
+    weight = np.empty(len(pool))
+    weight[pool_order] = share
+    return weight, distance, tied
+
+
+def matches(t, p, target):
+    if (p <= 0).any() or (p >= 1).any():
+        raise AnalysisError('Matching cannot use propensities equal to zero or one.')
+    treated, control = np.flatnonzero(t == 1), np.flatnonzero(t == 0)
+    logit = np.log(p / (1 - p))
+    if np.ptp(logit) <= TIE_TOLERANCE:
+        raise AnalysisError('Every observation has the same propensity score, so there is nothing to match on. '
+                            'Use an outcome regression or the descriptive difference.', 'unsupported_configuration')
+    w1, w0 = np.zeros(len(t)), np.zeros(len(t))
+    distances, ties = [], []
+    details = {'metric': 'absolute logit propensity distance', 'replacement': True, 'caliper': None,
+               'ties': 'Observations tied for nearest share the match equally, so row order cannot change the estimate.',
+               'distinct_propensity_scores': int(len(np.unique(np.round(logit, 9))))}
+    if target in {'ATE', 'ATT'}:
+        weight, distance, tied = matched_weights(logit[treated], logit[control])
+        w1[treated] += 1
+        w0[control] += weight
+        distances.append(distance)
+        ties.append(tied)
+        details['controls_used_as_matches'] = int((weight > 0).sum())
+        details['controls_available'] = int(len(control))
+    if target in {'ATE', 'ATC'}:
+        weight, distance, tied = matched_weights(logit[control], logit[treated])
+        w0[control] += 1
+        w1[treated] += weight
+        distances.append(distance)
+        ties.append(tied)
+        details['treated_used_as_matches'] = int((weight > 0).sum())
+        details['treated_available'] = int(len(treated))
+    distances, ties = np.concatenate(distances), np.concatenate(ties)
+    details.update(mean_distance=float(distances.mean()), max_distance=float(distances.max()),
+                   matches_made=int(len(ties)), matches_with_ties=int((ties > 1).sum()),
+                   largest_tie=int(ties.max()))
+    return w1, w0, details
 
 def ess(w):return float(w.sum()**2/(w@w)) if w@w else 0.
 
@@ -359,6 +424,26 @@ def bootstrap(d):
            'method':'IID percentile bootstrap, propensity refitted in every replicate','scope':'Independent observations, adequate overlap and appropriate models; no graph uncertainty.'}
     r.update(requested_replicates=s['bootstrap_reps'],successful_replicates=len(estimates),seed=s['seed']);return r
 
+def point_estimate(d):
+    """The number analyze() reports for prepared rows, without interval or diagnostics.
+
+    Checks of a recorded comparison re-estimate with this function, so they repeat the
+    comparison's own calculation on its own rows and coding. test_checks.py holds it equal
+    to analyze() for every method and target population.
+    """
+    s = d.spec
+    if s['method'] in {'linear_regression', 'logistic_regression'}:
+        return regression(d)[0]
+    if s['method'] == 'descriptive_difference':
+        return float(d.y[d.t == 1].mean() - d.y[d.t == 0].mean())
+    p = propensity(d.t, d.x)
+    if s['method'] == 'propensity_score_weighting':
+        w1, w0 = weights(d.t, p, s['estimand'])
+    else:
+        w1, w0, _details = matches(d.t, p, s['estimand'])
+    return float(np.average(d.y, weights=w1) - np.average(d.y, weights=w0))
+
+
 def analyze(frame,dag,supplied):
     s=validate_spec(supplied)
     if not {s['treatment'],s['outcome']}.issubset({n['name'] for n in dag.get('nodes',[])}):raise AnalysisError('Draw both comparison variables on the saved graph.','invalid_graph')
@@ -374,9 +459,14 @@ def analyze(frame,dag,supplied):
         p=propensity(d.t,d.x)
         if s['method']=='propensity_score_weighting':
             w1,w0=weights(d.t,p,s['estimand']);interval=bootstrap(d) if s['uncertainty']=='auto' else unavailable('Not requested.')
+            if not d.x.shape[1]:alerts.append('No adjustment variables were selected, so every observation gets the same weight and this estimate equals the unadjusted difference.')
         else:
             w1,w0,extra=matches(d.t,p,s['estimand']);interval=unavailable('Matching-appropriate variance is not implemented; ordinary bootstrap is deliberately not substituted.')
             alerts.append('Matching uses no caliper. Review match distances and remaining imbalance.')
+            if extra['matches_with_ties']:
+                alerts.append(f"{extra['matches_with_ties']} of {extra['matches_made']} matches were ties between observations with the same "
+                              f"propensity score ({extra['distinct_propensity_scores']} distinct scores). Tied observations share the match "
+                              'equally, which compares groups of equal score rather than individual pairs.')
         effect=float(np.average(d.y,weights=w1)-np.average(d.y,weights=w0));diag=diagnostics(d,p,w1,w0,s['method'])
     else:
         a,b=d.y[d.t==1],d.y[d.t==0];effect=float(a.mean()-b.mean());v1,v0=a.var(ddof=1)/len(a),b.var(ddof=1)/len(b);se=float(np.sqrt(v1+v0))

@@ -18,13 +18,16 @@
       </div>
       <article v-if="result.diagnostics?.length">
         <h4>Assumptions and warnings</h4>
-        <ul><li v-for="item in result.diagnostics" :key="item.label"><strong>{{ item.label }}:</strong> {{ item.value }} — {{ item.details }}</li></ul>
+        <ul>
+          <li v-for="note in codingWarnings" :key="`coding-${note.variable}`"><strong>Coding of {{ note.variable }}:</strong> {{ note.message }}</li>
+          <li v-for="item in result.diagnostics" :key="item.label"><strong>{{ item.label }}:</strong> {{ item.value }} — {{ item.details }}</li>
+        </ul>
       </article>
       <div class="content-grid">
         <article><h4>Estimator comparison</h4>
           <p v-if="!result.estimator_comparison?.length">No estimator comparison recorded.</p>
-          <ul><li v-for="item in result.estimator_comparison || []" :key="item.method_name"><strong>{{ item.method_name }}</strong>: {{ item.error ? 'Unavailable: ' + item.error : metric(item.estimated_effect) }}</li></ul>
-          <p>Agreement can still reflect shared bias. An error or unsupported method is not a passed check.</p>
+          <ul><li v-for="item in result.estimator_comparison || []" :key="item.method_name"><strong>{{ item.method_name }}</strong>: {{ item.status === 'not_applicable' ? 'Not applicable. ' + item.note : item.error ? 'Unavailable: ' + item.error : metric(item.estimated_effect) }}</li></ul>
+          <p>Agreement can still reflect shared bias. An error or a method that does not apply is not a passed check.</p>
         </article>
         <article><h4>Individual refutations</h4>
           <p v-if="!Object.keys(result.refutations || {}).length">No refutations recorded.</p>
@@ -85,6 +88,7 @@ const props = defineProps({ result: { type: Object, default: null }, running: Bo
 defineEmits(["run", "export-json", "export-csv"])
 const matchedComparison = computed(() => Boolean(props.result?.analysis_key) && props.result.analysis_key === props.comparison?.analysis_key)
 const geometry = computed(() => sweepGeometry(props.result?.sensitivity_points || []))
+const codingWarnings = computed(() => (props.result?.variable_coding || []).filter(note => note.severity === "warning"))
 const scoreLabel = computed(() => {
   const score = finite(props.result?.robustness_score)
   return score === null ? "Not available" : `Composite diagnostic: ${Math.round(score * 100)} / 100`

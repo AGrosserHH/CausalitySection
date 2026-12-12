@@ -37,9 +37,31 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/5.1/howto/deployment/checklist/
 
+# Where the database, uploads and logs are kept. The project folder by default; the
+# container image points this at a mounted volume so the data outlives the container.
+DATA_DIR = Path(os.getenv("AITIOLIN_DATA_DIR", "").strip() or BASE_DIR)
+
 # SECURITY WARNING: keep the secret key used in production secret!
 INSECURE_DEV_SECRET_KEY = "django-insecure-dev-key-change-me"
-SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", INSECURE_DEV_SECRET_KEY)
+
+
+def resolve_secret_key(data_dir: Path) -> str:
+    """DJANGO_SECRET_KEY if set; else the key file kept with the data; else the dev key.
+
+    The container generates `secret_key` in its data volume on first start. Reading the
+    file here, and not only in the start-up script, means a maintenance command run with
+    `docker compose exec backend python manage.py ...` uses the same key as the server.
+    """
+    key = os.getenv("DJANGO_SECRET_KEY", "").strip()
+    if key:
+        return key
+    key_file = Path(data_dir) / "secret_key"
+    if key_file.is_file():
+        key = key_file.read_text(encoding="utf-8").strip()
+    return key or INSECURE_DEV_SECRET_KEY
+
+
+SECRET_KEY = resolve_secret_key(DATA_DIR)
 
 # SECURITY WARNING: don't run with debug turned on in production!
 # Off unless .env turns it on, so an installation that omits the setting is not exposed.
@@ -52,10 +74,6 @@ if not DEBUG and SECRET_KEY == INSECURE_DEV_SECRET_KEY:
     )
 
 ALLOWED_HOSTS = env_list("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1")
-
-# Where the database, uploads and logs are kept. The project folder by default; the
-# container image points this at a mounted volume so the data outlives the container.
-DATA_DIR = Path(os.getenv("AITIOLIN_DATA_DIR", "").strip() or BASE_DIR)
 
 # Application definition
 

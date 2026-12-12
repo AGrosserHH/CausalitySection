@@ -74,6 +74,7 @@ from .services import (
     select_estimation_method,
     summarize_graph_copilot,
     summarize_robustness,
+    variable_coding_notes,
     verify_proposed_edges,
 )
 
@@ -342,6 +343,7 @@ def causal_inference(request):
             status=400,
         )
 
+    raw_data_frame = data_frame
     data_frame = preprocess_data_frame_for_causal(data_frame)
 
     treatment_name = treatment_var.name
@@ -411,6 +413,9 @@ def causal_inference(request):
         "method_name": inference_result["method_name"],
         "graph_image": graph_image_url,
         "estimand_string": inference_result["estimand_string"],
+        # Text columns were turned into numbers before estimation; say how, because for
+        # more than two categories the coding decides what the number means.
+        "variable_coding": variable_coding_notes(raw_data_frame, data_frame, treatment_name, outcome_name),
     }
     response_serializer = CausalInferenceResponseSerializer(data=response_payload)
     response_serializer.is_valid(raise_exception=True)
@@ -683,9 +688,10 @@ def assess_query(request):
         }
     else:
         method_name = select_estimation_method(identified_estimand, None) or ""
-        adjustment_set = list((identified_estimand.get_backdoor_variables() or []))
-        iv_candidates = list((identified_estimand.get_instrumental_variables() or []))
-        frontdoor_variables = list((identified_estimand.get_frontdoor_variables() or []))
+        # Sorted, so the same graph always reports its sets in the same order.
+        adjustment_set = sorted(identified_estimand.get_backdoor_variables() or [])
+        iv_candidates = sorted(identified_estimand.get_instrumental_variables() or [])
+        frontdoor_variables = sorted(identified_estimand.get_frontdoor_variables() or [])
         admissibility_summary = build_admissibility_summary(
             directed_graph,
             identified_estimand,
@@ -707,15 +713,25 @@ def assess_query(request):
         if not overlap_ok:
             badge = "reject"
             reasons = ["Overlap check failed."]
-        elif admissibility_summary["open_backdoor_paths"] and not adjustment_set:
+        elif not admissibility_summary["adjustment_valid"]:
             badge = "caution"
-            reasons = ["Identification exists, but unresolved backdoor paths remain open."]
+            reasons = [
+                "The adjustment set does not isolate the causal effect: "
+                + (
+                    "it includes a variable caused by the treatment."
+                    if not admissibility_summary["open_backdoor_paths"]
+                    else "a non-causal path between treatment and outcome stays open."
+                )
+            ]
         elif method_name and (adjustment_set or iv_candidates or frontdoor_variables):
             badge = "trust"
             reasons = ["Identification and admissibility checks passed."]
         else:
             badge = "caution"
-            reasons = ["Identification found but admissibility evidence is limited."]
+            reasons = [
+                "The graph draws no common cause of treatment and outcome, so nothing is adjusted "
+                "for. The estimate is causal only if no such cause was left out."
+            ]
 
         response_payload = {
             "identifiable": True,
@@ -734,6 +750,7 @@ def assess_query(request):
             "treatment_variation": admissibility_summary["treatment_variation"],
             "outcome_variation": admissibility_summary["outcome_variation"],
             "graph_issues": admissibility_summary["graph_issues"],
+            "causal_paths": admissibility_summary["causal_paths"],
             "open_backdoor_paths": admissibility_summary["open_backdoor_paths"],
             "blocked_paths": admissibility_summary["blocked_paths"],
             "admissibility_checklist": admissibility_summary["admissibility_checklist"],
@@ -750,11 +767,11 @@ def _load_graph_dataset_and_nodes(graph_id: int):
     except CausalGraph.DoesNotExist:
         return None, None, None, Response({"error": "Graph not found."}, status=404)
 
-    data_frame, _dataset_source, error_response = _read_effective_dataframe(graph)
+    raw_data_frame, _dataset_source, error_response = _read_effective_dataframe(graph)
     if error_response is not None:
         return None, None, None, error_response
 
-    data_frame = preprocess_data_frame_for_causal(data_frame)
+    data_frame = preprocess_data_frame_for_causal(raw_data_frame)
 
     edges = CausalEdge.objects.filter(graph_id=graph_id)
     if not edges.exists():
@@ -762,7 +779,8 @@ def _load_graph_dataset_and_nodes(graph_id: int):
 
     edge_list = [(edge.source.name, edge.target.name) for edge in edges]
     dot_graph, _, node_names = build_dot_graph(edge_list)
-    return graph, data_frame, (dot_graph, node_names), None
+    # The frame as loaded goes along so callers can report how text columns were coded.
+    return graph, data_frame, (dot_graph, node_names, raw_data_frame), None
 
 
 @api_view(["POST"])
@@ -779,7 +797,7 @@ def robustness_dashboard(request):
     graph, data_frame, graph_data, error_response = _load_graph_dataset_and_nodes(graph_id)
     if error_response is not None:
         return error_response
-    dot_graph, node_names = graph_data
+    dot_graph, node_names, raw_data_frame = graph_data
 
     try:
         treatment_var = Variable.objects.get(id=treatment_id, graph=graph)
@@ -812,7 +830,12 @@ def robustness_dashboard(request):
         "backdoor.propensity_score_weighting",
     ]
 
-    estimator_comparison = run_estimator_comparison(model, identified_estimand, method_names)
+    # Propensity methods compare two groups. With any other treatment they cannot run, so
+    # say that up front and point to the path that can, without calling it a failure.
+    treatment_values = int(pd.Series(data_frame[treatment_var.name]).nunique(dropna=True))
+    estimator_comparison = run_estimator_comparison(
+        model, identified_estimand, method_names, treatment_name=treatment_var.name, treatment_values=treatment_values,
+    )
     successful = next((item for item in estimator_comparison if not item.get("error")), None)
     baseline_method = successful["method_name"] if successful else ""
 
@@ -847,7 +870,7 @@ def robustness_dashboard(request):
         }
 
     try:
-        adjustment_set = list(identified_estimand.get_backdoor_variables() or [])
+        adjustment_set = sorted(identified_estimand.get_backdoor_variables() or [])
     except Exception:
         adjustment_set = []
     sweep = compute_confounder_sensitivity_sweep(
@@ -884,6 +907,9 @@ def robustness_dashboard(request):
         "diagnostics": diagnostics,
         "sensitivity_points": sensitivity_points,
         "robustness_score": robustness_score,
+        "variable_coding": variable_coding_notes(
+            raw_data_frame, data_frame, treatment_var.name, outcome_var.name
+        ),
     }
     response_serializer = RobustnessDashboardResponseSerializer(data=response_payload)
     response_serializer.is_valid(raise_exception=True)
@@ -954,7 +980,7 @@ def what_if_analysis(request):
     graph, data_frame, graph_data, error_response = _load_graph_dataset_and_nodes(graph_id)
     if error_response is not None:
         return error_response
-    dot_graph, node_names = graph_data
+    dot_graph, node_names, _raw_data_frame = graph_data
 
     try:
         treatment_var = Variable.objects.get(id=treatment_id, graph=graph)

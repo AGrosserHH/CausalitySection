@@ -8,6 +8,8 @@ __pycache__/
 .env
 .venv/
 venv/
+# A secret key kept with the data (settings.py reads it when DJANGO_SECRET_KEY is unset)
+secret_key
 
 # Django uploads and generated files
 causalproject/media/

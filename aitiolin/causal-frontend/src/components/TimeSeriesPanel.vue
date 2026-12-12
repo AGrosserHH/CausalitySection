@@ -45,12 +45,14 @@
           <ul class="compact-list">
             <li v-for="edge in result.edge_stability || []" :key="`${edge.source}-${edge.target}`">
               <strong>{{ edge.source }} -> {{ edge.target }}</strong>
-              <span> | {{ edge.status }}</span>
+              <span> | {{ statusText(edge.status) }}</span>
               <span> | lag {{ edge.best_lag ?? 'n/a' }}</span>
               <span> | strength {{ formatMetric(edge.mean_strength) }}</span>
               <span> | stability {{ formatMetric(edge.stability) }}</span>
+              <span v-if="edge.window_strengths?.length"> | measured in {{ edge.valid_windows ?? 0 }} of {{ edge.window_strengths.length }} windows</span>
             </li>
           </ul>
+          <p class="card-note">Strength and stability use only the windows with enough observations. An edge needs at least two such windows to be classified.</p>
         </article>
 
         <article class="panel-card">
@@ -66,7 +68,7 @@
               </div>
               <ul class="compact-list">
                 <li v-for="edge in window.edges || []" :key="`${window.label}-${edge.source}-${edge.target}`">
-                  {{ edge.source }} -> {{ edge.target }} | {{ formatMetric(edge.strength) }} | lag {{ edge.best_lag ?? 'n/a' }}
+                  {{ edge.source }} -> {{ edge.target }} | {{ edge.status === 'insufficient_evidence' ? 'not enough observations' : formatMetric(edge.strength) }} | lag {{ edge.best_lag ?? 'n/a' }}
                 </li>
               </ul>
             </div>
@@ -116,11 +118,19 @@ defineEmits([
 ])
 
 function formatMetric(value) {
+  // Number(null) is 0: a missing value must not be shown as a measured zero.
+  if (value === null || value === undefined || value === "") {
+    return "n/a"
+  }
   const parsed = Number(value)
   if (!Number.isFinite(parsed)) {
     return "n/a"
   }
   return parsed.toFixed(4)
+}
+
+function statusText(status) {
+  return status === "insufficient_evidence" ? "not enough evidence" : status
 }
 </script>
 
@@ -237,6 +247,12 @@ function formatMetric(value) {
 .compact-list {
   margin: 0;
   padding-left: 18px;
+}
+
+.card-note {
+  margin: 8px 0 0;
+  font-size: 0.85em;
+  opacity: 0.75;
 }
 
 @media (max-width: 900px) {

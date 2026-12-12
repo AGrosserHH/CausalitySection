@@ -27,7 +27,8 @@ starts take seconds. Stop with `Ctrl+C`, or `docker compose down` from another t
 - **Your data.** The database, uploads and logs live in the Docker volume `aitiolin-data` and survive
   restarts. `docker compose down --volumes` deletes them. Expired sessions are removed hourly by the
   `purge` container, so no scheduler is needed.
-- **Secret key.** A random `DJANGO_SECRET_KEY` is generated on first start and stored in that volume.
+- **Secret key.** A random key is generated on first start and stored in that volume as
+  `secret_key`; the backend reads it from there whenever `DJANGO_SECRET_KEY` is not set.
 - **Settings.** Optional values go in a file named `.env` next to `compose.yaml` (git-ignored):
 
   ```
@@ -49,7 +50,7 @@ manual setup below is for development.
 
 For the manual setup:
 
-- Python 3.10+
+- Python 3.11+ (3.11 is what the Docker image and CI use; the pinned versions in `constraints.txt` need at least 3.11)
 - Node.js 20+ (LTS recommended)
 
 ## Backend Setup (Django)
@@ -57,7 +58,7 @@ For the manual setup:
 ```bash
 cd causalproject
 ..\..\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+pip install -r requirements.txt -c constraints.txt
 copy .env.example .env
 # optional: edit .env to enable LLM assistance (see "LLM endpoint" below)
 python manage.py migrate
@@ -66,13 +67,19 @@ python manage.py runserver 127.0.0.1:8000
 
 If you prefer an isolated backend-only environment, create and activate `causalproject/.venv` instead.
 
+`requirements.txt` lists what the backend needs; `constraints.txt` pins the exact version of every
+package, including the numerical libraries `requirements.txt` leaves open. The Docker image, CI and
+this local install all use it, so the same analysis gives the same numbers everywhere. Installing
+without `-c constraints.txt` works, but may pick versions that were not tested. The header of
+`constraints.txt` says how to regenerate it after changing `requirements.txt`.
+
 Backend runs at `http://127.0.0.1:8000`.
 
 ### Environment Variables
 
 Configured in `causalproject/.env`:
 
-- `DJANGO_SECRET_KEY` - required whenever debug is off; the backend refuses to start without it
+- `DJANGO_SECRET_KEY` - required whenever debug is off; the backend refuses to start without it. If the variable is unset, a file named `secret_key` in the data folder (`AITIOLIN_DATA_DIR`) is used instead; the Docker image generates one there
 - `DJANGO_DEBUG` (default: off) - `.env.example` turns it on for local development
 - `DJANGO_ALLOWED_HOSTS`
 - `DJANGO_CORS_ALLOWED_ORIGINS`
@@ -153,9 +160,9 @@ that session. See [Private prototype workspaces](#private-prototype-workspaces).
 | POST | `/api/upload_csv/` | Upload dataset CSV, create graph + variables |
 | GET | `/api/graph_details/<id>/` | Return graph nodes, edges, positions |
 | POST | `/api/save_graph/` | Persist nodes, edges, and node positions |
-| POST | `/api/assess_query/` | Identification analysis: admissibility checklist, backdoor paths, adjustment sets |
-| POST | `/api/causal_inference/` | Run DoWhy causal estimation |
-| POST | `/api/robustness_dashboard/` | Estimator comparison, refutations, sensitivity, robustness score |
+| POST | `/api/assess_query/` | Identification analysis: admissibility checklist, causal and non-causal paths, adjustment sets |
+| POST | `/api/causal_inference/` | Run DoWhy causal estimation; `variable_coding` says how a text treatment or outcome was turned into numbers |
+| POST | `/api/robustness_dashboard/` | Estimator comparison (with agreement relative to the effect size), refutations, sensitivity, robustness score |
 | POST | `/api/openai/suggest_edges/` | LLM edge suggestions from variable names only |
 | POST | `/api/openai/draft_graph/` | LLM draft + statistical verification against uploaded dataset |
 | POST | `/api/time_series_analysis/` | Rolling-window temporal causal analysis, edge stability |
@@ -164,7 +171,7 @@ that session. See [Private prototype workspaces](#private-prototype-workspaces).
 | POST | `/api/agent/apply_cleaning/` | Causality Agent: apply accepted steps, persist a cleaned dataset copy |
 | POST | `/api/agent/suggest_model/` | Causality Agent: suggested causal model (edges + roles + estimator), LLM-assisted when an [LLM endpoint](#llm-endpoint) is configured and enabled |
 | POST | `/api/agent/estimate_plan/` | Causality Agent: re-evaluate identifiability + recommended estimator against the currently saved canvas graph |
-| POST | `/api/agent/compare_models/` | Causality Agent: estimate the effect under competing DAG variants (canvas / minimal / confounder-stressed) and report a stability verdict |
+| POST | `/api/agent/compare_models/` | Causality Agent: estimate the effect under competing DAG variants (canvas / minimal / confounder-stressed) and report a stability verdict (`stable` only when the estimates differ by at most 15% of the largest) |
 
 ## Private prototype workspaces
 
@@ -211,8 +218,39 @@ reproducibility guarantee.
 
 `/api/analysis/…` adds explicit treatment/control comparisons with reviewed encoding, confidence
 intervals where supported and overlap/balance diagnostics, recorded as workspace runs. Routes:
-`schema/`, `estimate/`, `history/`, `compare/`, `bundles/preview/`, `bundles/restore/` and
-`examples/<id>/load/`. The specification format is defined by `validate_spec` in
+`schema/`, `estimate/`, `history/`, `compare/`, `checks/`, `bundles/preview/`, `bundles/restore/` and
+`examples/<id>/load/`. Propensity matching shares a match equally between observations that are
+tied for nearest, so the estimate cannot depend on the order of the rows, and it is refused when
+no adjustment variable is selected, because then there is nothing to match on. The result lists
+how many matches were ties and how many observations were used as matches.
+
+**Checks for a recorded comparison.** `checks/` takes the `run_id` of a recorded comparison and
+nothing else. It repeats that comparison's own calculation on its own rows, so every check uses
+the two treatment values, the coding, the target population and the adjustment variables of the
+estimate it belongs to ("Run checks for this comparison" in the panel):
+
+- *Other estimators*: the estimators that fit the comparison, on the same rows. Adjusted
+  estimates that lie more than 15% of the largest one apart are flagged. The unadjusted
+  difference is listed for scale and kept out of the verdict.
+- *Shuffled treatment*: 100 runs with the treatment values shuffled between the rows. Flagged
+  when the estimate does not stand out from what these runs return.
+- *Added noise variable*: 20 runs with a variable of pure noise as one more adjustment variable.
+  Flagged when the estimate moves by more than 15% of its size.
+- *Random subsets*: 20 runs on a random 80% of the rows. Flagged when the direction changes.
+- *Unobserved confounder*: the robustness value of Cinelli and Hazlett (2020) for the linear
+  outcome regression on the same rows, with a table of how far the estimate could move. It is a
+  number to judge, not a verdict, and says so when the comparison uses another model.
+
+The checks are refused when the saved data, the graph (its layout included) or the application
+changed after the comparison was recorded, and when the recorded estimate does not come out
+again; a descriptive difference has none. They are recorded under the comparison's analysis key,
+so exporting the checks includes the comparison. The three repeated checks draw from the
+comparison's seed and run for up to 10,000 observations. None of the checks can show that the
+graph is right or that no unmeasured confounder exists. The robustness dashboard under Run
+Inference is a separate analysis with its own variable coding and does not refer to a reviewed
+comparison.
+
+The specification format is defined by `validate_spec` in
 `causalproject/causal_app/analysis/engine.py`; methods and limits are described in the
 [methods guide on aitiolin.io](https://aitiolin.io/methods.html). Backend code lives in
 `causalproject/causal_app/analysis/`; the workspace layer is `causalproject/causal_app/workspace/`.
@@ -237,6 +275,18 @@ before recovering, never while a request can still write files:
 ```sh
 python manage.py recover_locks --workers-stopped
 python manage.py purge_sessions
+```
+
+With Docker, the `purge` container already runs the hourly cleanup. Other `manage.py` commands
+run inside the backend container, for example `docker compose exec backend python manage.py
+purge_sessions`. For the recovery, stop the workers first and run the commands in one-off
+containers:
+
+```sh
+docker compose stop backend purge
+docker compose run --rm backend manage recover_locks --workers-stopped
+docker compose run --rm backend manage purge_sessions
+docker compose up -d
 ```
 
 Deletion covers owned server files and records. It does not remove downloaded bundles, host
@@ -267,7 +317,8 @@ published until it is edited and published on GitHub.
 - Uploaded datasets and generated graph images are written under `causalproject/media/`,
   which is **not** publicly served; they are delivered only through ownership-checked routes.
 - `python-dotenv` is used to load `.env`; it is listed in `requirements.txt`.
-- The robustness dashboard runs three estimators by default (`linear_regression`, `propensity_score_matching`, `propensity_score_weighting`). `doubly_robust_estimator` is excluded by default due to memory usage in dev.
+- The robustness dashboard runs three estimators by default (`linear_regression`, `propensity_score_matching`, `propensity_score_weighting`). `doubly_robust_estimator` is excluded by default due to memory usage in dev. The propensity methods compare two groups: for a treatment with any other number of values they are listed as not applicable, and Reviewed comparison is the place to compare two chosen categories.
+- **Text treatments are coded as numbers.** A yes/no column becomes 0/1. A column with more categories is coded 0, 1, 2, … in alphabetical order, and Run Inference, the robustness dashboard and the agent then estimate the change per one step of that code. That assumes the categories are ordered and equally far apart. The result says so and lists the coding; on the Churn sample the two steps of `Contract` are in fact very different in size. Use Reviewed comparison to compare two specific categories.
 
 ## Causality Agent (optional)
 
@@ -299,10 +350,11 @@ Important behavior:
 - Node positions are persisted with the saved graph and restored on reload.
 - Multi-select is supported with box selection, and the Canvas Details panel shows the current selection state.
 - **Graph Copilot** requires a configured [LLM endpoint](#llm-endpoint) and a dataset-linked graph. It calls `draft_graph` when a graph exists, otherwise falls back to `suggest_edges`.
-- The Copilot panel shows per-edge confidence, verifier breakdown (LLM prior, marginal/partial correlation, pair coverage, temporal precedence), and a recommended action (accept / review / reject).
-- The Identification panel shows DAG cycle status, admissibility checklist, adjustment sets, IV/frontdoor candidates, open/blocked backdoor paths, and sample/variation diagnostics.
-- The Robustness Dashboard shows estimator comparison, refuter results (placebo treatment, dummy outcome, random common cause, data subsample), linear sensitivity sweep, and an overall robustness score.
-- Time Series mode requires a time column; an entity column is optional. It splits the time range into consecutive windows shared by all entities (each with about the same number of distinct timestamps), lags each entity's full history so a window keeps the earlier values it depends on, and returns per-edge lagged associations and stability scores across windows. These are lagged correlations, not causal tests.
+- The Copilot panel shows per-edge confidence, verifier breakdown (LLM prior, marginal and partial association, pair coverage, temporal precedence), and a recommended action (accept / review / reject).
+- **How association is measured.** Two numbers: the absolute Pearson correlation. A number and a set of categories: the correlation ratio. Two sets of categories: Cramér's V. A yes/no column counts as a number. The partial check applies the same measure after controlling for up to four other variables, which it names. Categories enter as indicator columns, so no result depends on what a category is called or how the names sort. Text with more than 12 distinct values (an identifier, free text) is not assessed and is never used as a control.
+- The Identification panel shows DAG cycle status, admissibility checklist, adjustment sets, IV/frontdoor candidates, and sample/variation diagnostics. It sorts the paths between treatment and outcome into causal paths (which follow the arrows and carry the effect) and non-causal paths (backdoor paths and paths through a collider), and says which non-causal paths the adjustment set blocks. A collider keeps a path closed until it, or something it causes, is adjusted for. The verdict comes from d-separation over the whole graph; the lists show at most ten paths of up to six arrows each. "Minimal sets" is one smallest sufficient set, not every one.
+- The Robustness Dashboard shows estimator comparison, refuter results (placebo treatment, dummy outcome, random common cause, data subsample), linear sensitivity sweep, and an overall robustness score. Estimators that differ by more than 15% of the largest estimate are reported as disagreeing; the same limit applies when two Reviewed comparison runs of the same question are compared, and to the agent's `stable` verdict across competing graphs. The 15% is a judgement call, stated wherever it is applied.
+- Time Series mode requires a time column; an entity column is optional. It splits the time range into consecutive windows shared by all entities (each with about the same number of distinct timestamps), lags each entity's full history so a window keeps the earlier values it depends on, and returns per-edge lagged associations and stability scores across windows. These are lagged correlations, not causal tests. A window in which no entity has at least three lagged pairs is reported as not measurable and left out of strength and stability; it is not counted as an association of zero. An edge needs two measurable windows before it is classified, and is otherwise reported as `insufficient_evidence` with the number of windows that could be measured.
 
 ## VS Code Shell Quickstart
 

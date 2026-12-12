@@ -1,4 +1,6 @@
 import functools
+import itertools
+import math
 import os
 import warnings
 from typing import Any
@@ -63,15 +65,21 @@ def preprocess_data_frame_for_causal(data_frame: pd.DataFrame) -> pd.DataFrame:
     true_tokens = {"true", "t", "yes", "y", "1", "on"}
     false_tokens = {"false", "f", "no", "n", "0", "off"}
     boolean_tokens = true_tokens | false_tokens
+    # How each column became numbers: numeric, boolean, datetime or category. Category
+    # codes follow the alphabetical order of the labels and carry no meaning of their own,
+    # so anything that measures association must not treat them as quantities.
+    kinds: dict[str, str] = {}
 
     for column in processed.columns:
         series = processed[column]
 
         if pd.api.types.is_bool_dtype(series):
             processed[column] = series.astype("Int64").astype("float")
+            kinds[column] = "boolean"
             continue
 
         if pd.api.types.is_numeric_dtype(series):
+            kinds[column] = "numeric"
             continue
 
         normalized_text = series.astype("string").str.strip()
@@ -83,12 +91,14 @@ def preprocess_data_frame_for_causal(data_frame: pd.DataFrame) -> pd.DataFrame:
                 lambda value: 1.0 if value in true_tokens else 0.0 if value in false_tokens else pd.NA
             )
             processed[column] = bool_numeric.astype("float")
+            kinds[column] = "boolean"
             continue
 
         numeric_series = pd.to_numeric(series, errors="coerce")
         numeric_ratio = float(numeric_series.notna().mean())
         if numeric_ratio >= 0.8:
             processed[column] = numeric_series.astype("float")
+            kinds[column] = "numeric"
             continue
 
         datetime_series = pd.to_datetime(series, errors="coerce", utc=True, format="mixed")
@@ -98,12 +108,14 @@ def preprocess_data_frame_for_causal(data_frame: pd.DataFrame) -> pd.DataFrame:
                 (datetime_series - pd.Timestamp("1970-01-01", tz="UTC")) / pd.Timedelta(seconds=1)
             )
             processed[column] = epoch_seconds.astype("float")
+            kinds[column] = "datetime"
             continue
 
         cleaned = normalized_text.replace({"": pd.NA, "nan": pd.NA, "none": pd.NA, "null": pd.NA})
         categories = cleaned.astype("category")
         category_codes = categories.cat.codes.replace(-1, pd.NA).astype("float")
         processed[column] = category_codes
+        kinds[column] = "category"
 
     processed = processed.replace([float("inf"), float("-inf")], pd.NA)
 
@@ -119,7 +131,74 @@ def preprocess_data_frame_for_causal(data_frame: pd.DataFrame) -> pd.DataFrame:
         else:
             processed[column] = numeric_series.fillna(0.0)
 
+    processed.attrs["column_kinds"] = kinds
     return processed
+
+
+CATEGORY_LEVEL_LIMIT = 12
+
+
+def describe_category_coding(raw: pd.Series, encoded: pd.Series) -> list[dict[str, Any]] | None:
+    """How a text column became numbers: [{'value': 'One year', 'code': 1.0}, ...] in code order.
+
+    Read off the encoded column itself, so it cannot drift from what the estimators see.
+    None for a column that was numeric already, that only held numbers written as text,
+    or that has too many distinct values to be a set of categories.
+    """
+    if pd.api.types.is_numeric_dtype(raw) or pd.api.types.is_bool_dtype(raw):
+        return None
+    text = raw.astype("string").str.strip()
+    observed = text.notna() & ~text.str.lower().isin({"", "nan", "none", "null"})
+    pairs = pd.DataFrame({"value": text[observed], "code": pd.to_numeric(encoded[observed], errors="coerce")})
+    pairs = pairs.dropna().drop_duplicates()
+    if pairs.empty or len(pairs) > CATEGORY_LEVEL_LIMIT or pairs["value"].duplicated().any():
+        return None
+    as_numbers = pd.to_numeric(pairs["value"], errors="coerce")
+    if as_numbers.notna().all() and (as_numbers == pairs["code"]).all():
+        return None
+    pairs = pairs.sort_values("code")
+    return [{"value": str(row.value), "code": float(row.code)} for row in pairs.itertuples()]
+
+
+def variable_coding_notes(
+    raw_frame: pd.DataFrame, encoded_frame: pd.DataFrame, treatment_name: str, outcome_name: str
+) -> list[dict[str, Any]]:
+    """Say how a text treatment or outcome was turned into numbers, and warn where the coding
+    decides what the estimate means: more than two categories are placed on one evenly spaced
+    scale, which the data may not support."""
+    notes: list[dict[str, Any]] = []
+    for name, role in ((treatment_name, "treatment"), (outcome_name, "outcome")):
+        if name not in raw_frame.columns or name not in encoded_frame.columns:
+            continue
+        levels = describe_category_coding(raw_frame[name], encoded_frame[name])
+        if not levels:
+            continue
+        listing = ", ".join(f"{level['value']} = {level['code']:g}" for level in levels)
+        if len(levels) == 2:
+            low, high = levels[0]["value"], levels[1]["value"]
+            message = (
+                f"{name} is coded {listing}. The estimate compares {high} with {low}."
+                if role == "treatment"
+                else f"{name} is coded {listing}. The estimate is a change in the share of {high}."
+            )
+            severity = "info"
+        elif role == "treatment":
+            message = (
+                f"{name} has {len(levels)} categories, coded in alphabetical order: {listing}. "
+                "The estimate is the change in the outcome for one step up this code. That treats "
+                "the categories as ordered and equally far apart, which the data may not support. "
+                "To compare two specific categories, use Reviewed comparison."
+            )
+            severity = "warning"
+        else:
+            message = (
+                f"{name} has {len(levels)} categories, coded in alphabetical order: {listing}. "
+                "The estimate is a change in this code, which has a clear meaning only if the "
+                "categories are ordered and equally far apart."
+            )
+            severity = "warning"
+        notes.append({"variable": name, "role": role, "levels": levels, "severity": severity, "message": message})
+    return notes
 
 
 def _escape_gml_label(value: str) -> str:
@@ -223,6 +302,73 @@ def _layered_positions(graph: nx.DiGraph) -> tuple[dict[str, tuple[float, float]
             positions[node] = (column * x_gap, ((len(ordered) - 1) / 2 - row) * y_gap)
     max_rows = max(len(layer) for layer in generations) if generations else 1
     return positions, len(generations), max_rows
+
+
+def arrow_clearance(positions: dict[str, tuple[float, float]], edges: list[tuple[str, str]]) -> float:
+    """Smallest distance between an arrow and a node that is not one of its two ends."""
+    smallest = float("inf")
+    for source, target in edges:
+        (ax, ay), (bx, by) = positions[source], positions[target]
+        dx, dy = bx - ax, by - ay
+        length_squared = dx * dx + dy * dy
+        if length_squared == 0:
+            continue
+        for node, (px, py) in positions.items():
+            if node in (source, target):
+                continue
+            along = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / length_squared))
+            smallest = min(smallest, math.hypot(px - (ax + along * dx), py - (ay + along * dy)))
+    return smallest
+
+
+# Canvas nodes are 54 px wide. An arrow this far from a node's centre clears it visibly.
+CANVAS_ARROW_ROOM = 60.0
+
+
+def canvas_positions(edge_list: list[tuple[str, str]]) -> dict[str, dict[str, int]]:
+    """Canvas coordinates for a preset graph: causes on the left, effects on the right.
+
+    Columns follow the causal order, each centred on the same line. If that leaves an
+    arrow too close to a node it does not touch, columns are shifted up or down until
+    every arrow has room, so none is hidden behind a node, as happened when nodes were
+    laid out in a grid by name.
+    """
+    edges = [(str(source), str(target)) for source, target in edge_list]
+    graph = nx.DiGraph(edges)
+    if nx.is_directed_acyclic_graph(graph):
+        layers = [sorted(layer) for layer in nx.topological_generations(graph)]
+    else:
+        layers = [[node] for node in sorted(graph.nodes)]
+
+    column_gap, layer_height = 240, 280
+
+    def place(shifts: tuple[int, ...]) -> dict[str, tuple[float, float]]:
+        placed: dict[str, tuple[float, float]] = {}
+        for column, (layer, shift) in enumerate(zip(layers, shifts)):
+            for row, node in enumerate(layer):
+                offset = 0.0 if len(layer) == 1 else -layer_height / 2 + row * layer_height / (len(layer) - 1)
+                placed[node] = (column * column_gap, offset + shift)
+        return placed
+
+    best = place((0,) * len(layers))
+    best_clearance = arrow_clearance(best, edges)
+    if best_clearance < CANVAS_ARROW_ROOM and 1 < len(layers) <= 6:  # 3^6 arrangements at most
+        # Fewest shifted columns first, so the result stays as close to centred as it can.
+        arrangements = sorted(
+            itertools.product((0, -90, 90), repeat=len(layers)),
+            key=lambda shifts: sum(1 for shift in shifts if shift),
+        )
+        for shifts in arrangements:
+            candidate = place(shifts)
+            clearance = arrow_clearance(candidate, edges)
+            if clearance >= CANVAS_ARROW_ROOM:
+                best = candidate
+                break
+            if clearance > best_clearance + 1e-9:
+                best, best_clearance = candidate, clearance
+
+    top = min((y for _, y in best.values()), default=0.0)
+    return {node: {"x": int(round(140 + x)), "y": int(round(80 + y - top))} for node, (x, y) in best.items()}
 
 
 def draw_dag_figure(
@@ -336,24 +482,6 @@ def generate_graph_image(
     return settings.MEDIA_URL.rstrip("/") + f"/causal_graphs/{image_name}"
 
 
-def _safe_numeric_correlation(data_frame: pd.DataFrame, source: str, target: str) -> float | None:
-    if source not in data_frame.columns or target not in data_frame.columns:
-        return None
-
-    try:
-        pair = data_frame[[source, target]].apply(pd.to_numeric, errors="coerce").dropna()
-    except Exception:
-        return None
-
-    if pair.empty:
-        return None
-
-    corr = pair[source].corr(pair[target])
-    if corr is None or pd.isna(corr):
-        return None
-    return float(abs(corr))
-
-
 _MISSING_TEXT_TOKENS = {"", "nan", "none", "null"}
 
 
@@ -377,43 +505,128 @@ def _safe_pair_coverage(data_frame: pd.DataFrame, source: str, target: str) -> f
     return float(observed.mean())
 
 
-def _safe_partial_correlation(data_frame: pd.DataFrame, source: str, target: str) -> float | None:
-    if source not in data_frame.columns or target not in data_frame.columns:
+ASSOCIATION_DETAILS = {
+    "abs_pearson": "Absolute Pearson correlation between source and target.",
+    "correlation_ratio": (
+        "Correlation ratio between source and target: how much of the numeric variable the "
+        "categories explain. It does not depend on what the categories are called."
+    ),
+    "cramers_v": (
+        "Cramér's V between source and target, both categorical. It does not depend on what "
+        "the categories are called."
+    ),
+    "not_assessed": (
+        "Not assessed: a variable is missing, constant, or text with too many distinct values "
+        "to compare as categories."
+    ),
+}
+
+
+def _association_block(
+    raw: pd.Series, encoded: pd.Series, kind: str, as_control: bool = False
+) -> tuple[np.ndarray | None, np.ndarray, bool]:
+    """One variable as columns for an association measure.
+
+    Returns the columns (or None when the variable cannot be assessed), the rows that hold
+    a value, and whether the variable is categorical. A number, a yes/no or a date is one
+    column. A text column with a few categories becomes one indicator column per category
+    after the first, so nothing depends on the labels or their alphabetical order. Text
+    with more distinct values than CATEGORY_LEVEL_LIMIT (an identifier, free text) is not
+    assessed. Used as a control, missing categories get an indicator of their own.
+    """
+    observed = _observed_mask(raw)
+    if kind != "category":
+        values = pd.to_numeric(encoded, errors="coerce").to_numpy(dtype=float)
+        return values.reshape(-1, 1), observed.to_numpy(dtype=bool), False
+    labels = raw.astype("string").str.strip()
+    levels = sorted(labels[observed].unique())
+    if not 2 <= len(levels) <= CATEGORY_LEVEL_LIMIT:
+        return None, observed.to_numpy(dtype=bool), True
+    columns = [(labels == level).fillna(False).to_numpy(dtype=float) for level in levels[1:]]
+    if as_control and not observed.all():
+        columns.append((~observed).to_numpy(dtype=float))
+    return np.column_stack(columns), observed.to_numpy(dtype=bool), True
+
+
+def _residual_basis(block: np.ndarray, design: np.ndarray) -> np.ndarray:
+    """Orthonormal basis of what is left of the columns after the design explains what it can."""
+    coefficients, *_ = np.linalg.lstsq(design, block, rcond=None)
+    left, singular, _ = np.linalg.svd(block - design @ coefficients, full_matrices=False)
+    if not singular.size or singular.max() <= 1e-10:
+        return left[:, :0]
+    return left[:, singular > singular.max() * 1e-8]
+
+
+def _association(x: np.ndarray, y: np.ndarray, controls: np.ndarray | None = None) -> float | None:
+    """Strength of association between two sets of columns, from 0 to 1.
+
+    The root mean square of the canonical correlations, after removing what the control
+    columns explain. For two numbers that is the absolute Pearson (or partial)
+    correlation; for categories against a number the correlation ratio; for two sets of
+    categories Cramér's V. One definition covers every combination, and indicator columns
+    make it independent of category names.
+    """
+    rows = len(x)
+    design = np.ones((rows, 1)) if controls is None else np.column_stack([np.ones(rows), controls])
+    if rows < 5 or rows <= design.shape[1] + x.shape[1] + y.shape[1]:
         return None
-
-    numeric = data_frame.apply(pd.to_numeric, errors="coerce")
-    covariates = [column for column in numeric.columns if column not in {source, target}][:4]
-    required_columns = [source, target, *covariates]
-    subset = numeric[required_columns].dropna()
-    if subset.shape[0] < 5:
+    basis_x, basis_y = _residual_basis(x, design), _residual_basis(y, design)
+    if not basis_x.shape[1] or not basis_y.shape[1]:
         return None
+    canonical = np.clip(np.linalg.svd(basis_x.T @ basis_y, compute_uv=False), 0.0, 1.0)
+    return float(np.sqrt(np.sum(canonical ** 2) / min(basis_x.shape[1], basis_y.shape[1])))
 
-    if not covariates:
-        return _safe_numeric_correlation(subset, source, target)
 
-    design_matrix = subset[covariates].to_numpy(dtype=float)
-    design_matrix = np.column_stack([np.ones(len(design_matrix)), design_matrix])
+def pair_association(
+    raw_frame: pd.DataFrame,
+    encoded_frame: pd.DataFrame,
+    source: str,
+    target: str,
+    control_names: list[str] | tuple[str, ...] = (),
+) -> tuple[float | None, str, list[str]]:
+    """Association between two variables on the rows where both are observed, optionally
+    after controlling for others. Returns the score, the name of the measure, and the
+    controls that could be used (text with too many distinct values is left out)."""
+    kinds = encoded_frame.attrs.get("column_kinds", {})
 
-    def residualize(series_name: str) -> np.ndarray | None:
-        try:
-            vector = subset[series_name].to_numpy(dtype=float)
-            coefficients, *_ = np.linalg.lstsq(design_matrix, vector, rcond=None)
-            return vector - design_matrix @ coefficients
-        except Exception:
-            return None
+    def block(name: str, as_control: bool = False):
+        if name not in raw_frame.columns or name not in encoded_frame.columns:
+            return None, None, False
+        return _association_block(raw_frame[name], encoded_frame[name], kinds.get(name, "numeric"), as_control)
 
-    source_residual = residualize(source)
-    target_residual = residualize(target)
-    if source_residual is None or target_residual is None:
-        return None
+    x, x_observed, x_categorical = block(source)
+    y, y_observed, y_categorical = block(target)
+    if x is None or y is None:
+        return None, "not_assessed", []
+    metric = "cramers_v" if x_categorical and y_categorical else "correlation_ratio" if x_categorical or y_categorical else "abs_pearson"
+    rows = x_observed & y_observed
+    control_blocks, used = [], []
+    for name in control_names:
+        z, _observed, _categorical = block(name, as_control=True)
+        if z is not None:
+            control_blocks.append(z[rows])
+            used.append(name)
+    controls = np.column_stack(control_blocks) if control_blocks else None
+    try:
+        score = _association(x[rows], y[rows], controls)
+    except np.linalg.LinAlgError:
+        score = None
+    return score, metric if score is not None else "not_assessed", used
 
-    if np.std(source_residual) == 0 or np.std(target_residual) == 0:
-        return None
 
-    correlation = np.corrcoef(source_residual, target_residual)[0, 1]
-    if pd.isna(correlation):
-        return None
-    return float(abs(correlation))
+def association_matrix(raw_frame: pd.DataFrame) -> pd.DataFrame:
+    """Pairwise association between all columns, NaN where a pair cannot be assessed.
+    The same measures as pair_association, so ranking variable pairs does not depend on
+    category names either."""
+    encoded = preprocess_data_frame_for_causal(raw_frame)
+    names = list(raw_frame.columns)
+    result = pd.DataFrame(np.nan, index=names, columns=names, dtype=float)
+    for position, left in enumerate(names):
+        for right in names[position + 1:]:
+            score, _metric, _used = pair_association(raw_frame, encoded, left, right)
+            if score is not None:
+                result.at[left, right] = result.at[right, left] = score
+    return result
 
 
 def _strength_to_status(strength: float | None, strong_threshold: float, weak_threshold: float) -> str:
@@ -481,7 +694,7 @@ def verify_proposed_edges(
             }
         ]
 
-        support_score = _safe_numeric_correlation(encoded_frame, source, target)
+        support_score, support_metric, _ = pair_association(data_frame, encoded_frame, source, target)
         support_status = _strength_to_status(support_score, strong_threshold=0.2, weak_threshold=0.1)
         verifier_breakdown.append(
             {
@@ -489,7 +702,8 @@ def verify_proposed_edges(
                 "status": "conflict" if support_status == "rejected" else support_status,
                 "score": support_score,
                 "weight": 0.35,
-                "details": "Absolute Pearson correlation between source and target.",
+                "metric": support_metric,
+                "details": ASSOCIATION_DETAILS[support_metric],
             }
         )
         evidence.append(
@@ -498,13 +712,16 @@ def verify_proposed_edges(
                 "status": "rejected" if support_status == "rejected" else support_status,
                 "score": support_score,
                 "details": {
-                    "metric": "abs_pearson_corr",
+                    "metric": support_metric,
                     "note": "Pairwise association check.",
                 },
             }
         )
 
-        partial_score = _safe_partial_correlation(encoded_frame, source, target)
+        control_names = [name for name in encoded_frame.columns if name not in {source, target}][:4]
+        partial_score, _partial_metric, controls_used = pair_association(
+            data_frame, encoded_frame, source, target, control_names
+        )
         partial_status = _strength_to_status(partial_score, strong_threshold=0.12, weak_threshold=0.05)
         verifier_breakdown.append(
             {
@@ -512,7 +729,12 @@ def verify_proposed_edges(
                 "status": "conflict" if partial_status == "rejected" else partial_status,
                 "score": partial_score,
                 "weight": 0.25,
-                "details": "Residual correlation after controlling for up to four other variables.",
+                "controls": controls_used,
+                "details": (
+                    "Association left after controlling for " + ", ".join(controls_used) + "."
+                    if controls_used
+                    else "No other variable could be controlled for; this repeats the check above."
+                ),
             }
         )
         evidence.append(
@@ -521,7 +743,8 @@ def verify_proposed_edges(
                 "status": "rejected" if partial_status == "rejected" else partial_status,
                 "score": partial_score,
                 "details": {
-                    "metric": "abs_partial_corr",
+                    "metric": "partial_association",
+                    "controls": controls_used,
                     "note": "Approximate conditional independence screen.",
                 },
             }
@@ -743,9 +966,27 @@ def run_estimator_comparison(
     model: Any,
     identified_estimand: Any,
     method_names: list[str],
+    treatment_name: str = "",
+    treatment_values: int | None = None,
 ) -> list[dict[str, Any]]:
+    """Run each estimator. Each result says whether it ran (ok), failed (error) or does not
+    fit the treatment at all (not_applicable), which is not a failed check."""
     results = []
     for method_name in method_names:
+        if "propensity_score" in method_name and treatment_values is not None and treatment_values != 2:
+            results.append(
+                {
+                    "method_name": method_name,
+                    "estimated_effect": None,
+                    "error": "",
+                    "status": "not_applicable",
+                    "note": (
+                        f"Propensity methods compare two groups, and {treatment_name or 'the treatment'} "
+                        f"takes {treatment_values} values. Use Reviewed comparison to compare two of them."
+                    ),
+                }
+            )
+            continue
         try:
             estimate = model.estimate_effect(identified_estimand, method_name=method_name)
             value = getattr(estimate, "value", None)
@@ -757,6 +998,8 @@ def run_estimator_comparison(
                     "method_name": method_name,
                     "estimated_effect": value,
                     "error": "",
+                    "status": "ok",
+                    "note": "",
                 }
             )
         except Exception as exc:
@@ -765,6 +1008,8 @@ def run_estimator_comparison(
                     "method_name": method_name,
                     "estimated_effect": None,
                     "error": str(exc),
+                    "status": "error",
+                    "note": "",
                 }
             )
     return results
@@ -816,7 +1061,7 @@ def run_refutations_and_sensitivity(
     # the benchmark implies an impossible partial R2 (>= 1).
     sensitivity: dict[str, dict[str, Any]] = {}
     try:
-        backdoor_variables = list(identified_estimand.get_backdoor_variables() or [])
+        backdoor_variables = sorted(identified_estimand.get_backdoor_variables() or [])
     except Exception:
         backdoor_variables = []
 
@@ -933,6 +1178,11 @@ def compute_confounder_sensitivity_sweep(
     return result
 
 
+# Estimators that differ by more than this share of the largest estimate are reported as
+# disagreeing. A judgement call, stated in the diagnostic itself.
+ESTIMATOR_AGREEMENT_LIMIT = 0.15
+
+
 def summarize_robustness(
     estimator_comparison: list[dict[str, Any]],
     refutations: dict[str, dict[str, Any]],
@@ -948,14 +1198,43 @@ def summarize_robustness(
 
     diagnostics: list[dict[str, Any]] = []
     estimator_spread = None
+    relative_spread = None
+    attempted = [item for item in estimator_comparison if item.get("status") != "not_applicable"]
     if len(valid_estimates) >= 2:
         estimator_spread = float(max(valid_estimates) - min(valid_estimates))
+        largest = max(abs(value) for value in valid_estimates)
+        # Relative to the size of the effect: 0.05 apart is nothing for an effect of 2 and
+        # everything for an effect of 0.1.
+        relative_spread = estimator_spread / largest if largest > 0 else 0.0
+        agree = relative_spread <= ESTIMATOR_AGREEMENT_LIMIT
         diagnostics.append(
             {
                 "label": "Estimator spread",
                 "value": round(estimator_spread, 4),
-                "status": "good" if estimator_spread <= 0.2 else "watch",
-                "details": "Difference between the largest and smallest successful estimator outputs.",
+                "relative": round(relative_spread, 4),
+                "status": "good" if agree else "watch",
+                "details": (
+                    f"The estimators agree within {relative_spread:.0%} of the largest estimate."
+                    if agree
+                    else (
+                        f"The estimators disagree by {relative_spread:.0%} of the largest estimate "
+                        f"(more than {ESTIMATOR_AGREEMENT_LIMIT:.0%}), so the choice of method is "
+                        "moving the answer. Check overlap and balance, and report the range."
+                    )
+                ),
+            }
+        )
+    elif len(valid_estimates) == 1:
+        diagnostics.append(
+            {
+                "label": "Estimator spread",
+                "value": "not assessed",
+                "status": "watch",
+                "details": (
+                    "Only one estimator produced an estimate"
+                    + (" and no other method fits this treatment" if len(attempted) <= 1 else "")
+                    + ", so agreement between methods could not be checked."
+                ),
             }
         )
 
@@ -983,8 +1262,8 @@ def summarize_robustness(
     sensitivity_points = list(sensitivity_points or [])
 
     score_parts = []
-    if estimator_spread is not None:
-        score_parts.append(_clamp_unit(1.0 - estimator_spread / max(abs(baseline_estimate or 1.0), 1.0)))
+    if relative_spread is not None:
+        score_parts.append(_clamp_unit(1.0 - relative_spread))
     if refutations:
         score_parts.append(successful_refuters / max(len(refutations), 1))
     if sensitivity:
@@ -992,6 +1271,93 @@ def summarize_robustness(
     robustness_score = round(sum(score_parts) / len(score_parts), 4) if score_parts else 0.0
 
     return diagnostics, sensitivity_points, robustness_score
+
+
+PATH_LENGTH_LIMIT = 6
+PATHS_EXAMINED_LIMIT = 500
+PATHS_LISTED_LIMIT = 10
+
+
+def _format_path(directed_graph: nx.DiGraph, path: list[str]) -> str:
+    """Write a path with the arrows the graph actually has, e.g. 'T <- C -> Y'."""
+    parts = [str(path[0])]
+    for left, right in zip(path, path[1:]):
+        parts.append("->" if directed_graph.has_edge(left, right) else "<-")
+        parts.append(str(right))
+    return " ".join(parts)
+
+
+def _path_is_blocked(directed_graph: nx.DiGraph, path: list[str], adjusted: set[str]) -> bool:
+    """d-separation along one path. A chain or fork node blocks the path when it is adjusted
+    for. A collider blocks it unless the collider, or one of its descendants, is adjusted for."""
+    for previous, node, following in zip(path, path[1:], path[2:]):
+        if directed_graph.has_edge(previous, node) and directed_graph.has_edge(following, node):
+            if node not in adjusted and not (nx.descendants(directed_graph, node) & adjusted):
+                return True
+        elif node in adjusted:
+            return True
+    return False
+
+
+def classify_paths(
+    directed_graph: nx.DiGraph, treatment_name: str, outcome_name: str, adjustment_set: list[str]
+) -> dict[str, Any]:
+    """Sort the paths between treatment and outcome into the ones that carry the causal
+    effect and the non-causal ones, and say whether the adjustment set blocks the latter.
+
+    A causal path follows the arrows from treatment to outcome. Every other path is
+    non-causal: a backdoor path if it starts with an arrow into the treatment, otherwise
+    a path through a collider. Non-causal paths must be blocked for the estimate to be
+    the causal effect.
+    """
+    empty = {"causal_paths": [], "open_paths": [], "blocked_paths": [], "valid": False,
+             "post_treatment": [], "minimal_set": None}
+    if treatment_name not in directed_graph or outcome_name not in directed_graph:
+        return empty
+
+    adjusted = set(adjustment_set) & set(directed_graph.nodes)
+    causal: list[str] = []
+    open_paths: list[str] = []
+    blocked: list[str] = []
+    skeleton = directed_graph.to_undirected(as_view=True)
+    candidates = itertools.islice(
+        nx.all_simple_paths(skeleton, treatment_name, outcome_name, cutoff=PATH_LENGTH_LIMIT),
+        PATHS_EXAMINED_LIMIT,
+    )
+    for path in candidates:
+        text = _format_path(directed_graph, path)
+        if all(directed_graph.has_edge(left, right) for left, right in zip(path, path[1:])):
+            causal.append(text)
+        elif _path_is_blocked(directed_graph, path, adjusted):
+            blocked.append(text)
+        else:
+            open_paths.append(text)
+
+    # The listing above is capped. The verdict is not: it comes from d-separation in the
+    # graph without the treatment's outgoing edges, which covers every backdoor path, plus
+    # a direct look at whether a variable caused by the treatment is being adjusted for.
+    treatment_descendants = nx.descendants(directed_graph, treatment_name)
+    post_treatment = sorted(adjusted & treatment_descendants)
+    backdoor_graph = directed_graph.copy()
+    backdoor_graph.remove_edges_from(list(backdoor_graph.out_edges(treatment_name)))
+    separator = adjusted - {treatment_name, outcome_name}
+    backdoor_blocked = bool(nx.is_d_separator(backdoor_graph, {treatment_name}, {outcome_name}, separator))
+
+    # One smallest set that would do, drawn only from variables the treatment does not cause.
+    allowed = set(directed_graph.nodes) - treatment_descendants - {treatment_name, outcome_name}
+    found = nx.find_minimal_d_separator(backdoor_graph, treatment_name, outcome_name, restricted=allowed)
+
+    def shortest_first(items: list[str]) -> list[str]:
+        return sorted(items, key=lambda text: (len(text), text))[:PATHS_LISTED_LIMIT]
+
+    return {
+        "causal_paths": shortest_first(causal),
+        "open_paths": shortest_first(open_paths),
+        "blocked_paths": shortest_first(blocked),
+        "valid": backdoor_blocked and not post_treatment,
+        "post_treatment": post_treatment,
+        "minimal_set": sorted(found) if found is not None else None,
+    }
 
 
 def build_admissibility_summary(
@@ -1002,33 +1368,52 @@ def build_admissibility_summary(
     data_frame: pd.DataFrame,
 ) -> dict[str, Any]:
     graph_issues: list[str] = []
-    open_backdoor_paths: list[str] = []
-    blocked_paths: list[str] = []
 
     dag_valid = nx.is_directed_acyclic_graph(directed_graph)
     if not dag_valid:
         graph_issues.append("Graph contains a directed cycle.")
 
-    try:
-        all_paths = list(nx.all_simple_paths(directed_graph.to_undirected(), treatment_name, outcome_name, cutoff=4))
-    except Exception:
-        all_paths = []
-
-    adjustment_set = list((identified_estimand.get_backdoor_variables() or []))
-    for path in all_paths[:8]:
-        formatted_path = " -> ".join(path)
-        internal_nodes = set(path[1:-1])
-        if internal_nodes & set(adjustment_set):
-            blocked_paths.append(formatted_path)
-        else:
-            open_backdoor_paths.append(formatted_path)
+    adjustment_set = sorted(identified_estimand.get_backdoor_variables() or [])
+    if dag_valid:
+        paths = classify_paths(directed_graph, treatment_name, outcome_name, adjustment_set)
+    else:
+        # Blocking is only defined for an acyclic graph.
+        paths = {"causal_paths": [], "open_paths": [], "blocked_paths": [], "valid": False,
+                 "post_treatment": [], "minimal_set": None}
+    open_backdoor_paths = paths["open_paths"]
+    blocked_paths = paths["blocked_paths"]
+    if paths["post_treatment"]:
+        graph_issues.append(
+            "The adjustment set contains variables caused by the treatment ("
+            + ", ".join(paths["post_treatment"])
+            + "). Adjusting for them removes part of the effect or opens a non-causal path."
+        )
 
     treatment_series = pd.to_numeric(data_frame[treatment_name], errors="coerce")
     outcome_series = pd.to_numeric(data_frame[outcome_name], errors="coerce")
     treatment_variation = float(treatment_series.std()) if treatment_series.notna().any() else None
     outcome_variation = float(outcome_series.std()) if outcome_series.notna().any() else None
 
-    minimal_adjustment_sets = [adjustment_set] if adjustment_set else []
+    if paths["minimal_set"] is not None:
+        minimal_adjustment_sets = [paths["minimal_set"]]
+    else:
+        minimal_adjustment_sets = [adjustment_set] if adjustment_set else []
+
+    if not dag_valid:
+        path_status, path_details = "fail", "Paths cannot be assessed while the graph contains a cycle."
+    elif paths["valid"]:
+        path_status = "pass"
+        path_details = (
+            "The adjustment set blocks every non-causal path between treatment and outcome."
+            if blocked_paths
+            else "The graph has no non-causal path between treatment and outcome."
+        )
+    else:
+        path_status = "warn"
+        path_details = (
+            "A non-causal path between treatment and outcome stays open under the adjustment set, "
+            "so the estimate mixes the causal effect with other association."
+        )
     checklist = [
         {
             "label": "Graph is a DAG",
@@ -1047,14 +1432,16 @@ def build_admissibility_summary(
         },
         {
             "label": "Backdoor path review",
-            "status": "pass" if not open_backdoor_paths else "warn",
-            "details": "Open undirected paths may indicate unresolved confounding.",
+            "status": path_status,
+            "details": path_details,
         },
     ]
 
     return {
         "dag_valid": dag_valid,
         "graph_issues": graph_issues,
+        "adjustment_valid": paths["valid"],
+        "causal_paths": paths["causal_paths"],
         "open_backdoor_paths": open_backdoor_paths,
         "blocked_paths": blocked_paths,
         "sample_size": int(len(data_frame.index)),
@@ -1063,6 +1450,12 @@ def build_admissibility_summary(
         "minimal_adjustment_sets": minimal_adjustment_sets,
         "admissibility_checklist": checklist,
     }
+
+
+# Stability compares windows with each other, so an edge needs at least this many windows
+# with a measurable lagged association before it gets a strength, stability and status.
+TIME_SERIES_MIN_WINDOWS = 2
+TIME_SERIES_INSUFFICIENT = "insufficient_evidence"
 
 
 def analyze_time_series_graph(
@@ -1143,7 +1536,9 @@ def analyze_time_series_graph(
         if source not in numeric.columns or target not in numeric.columns:
             continue
 
-        lag_strengths: list[float] = []
+        # One entry per window. None means the window did not hold enough observations to
+        # measure anything, which is different from measuring an association of zero.
+        window_strengths: list[float | None] = []
         lag_choices: list[int | None] = []
         lag_signs: list[float] = []
 
@@ -1159,7 +1554,7 @@ def analyze_time_series_graph(
 
         for window_index, window in enumerate(window_edges):
             rows = window["rows"]
-            best_strength = 0.0
+            best_strength: float | None = None
             best_lag = None
             best_sign = 0.0
 
@@ -1186,52 +1581,69 @@ def analyze_time_series_graph(
 
                 mean_corr = float(np.mean(correlations))
                 strength = float(abs(mean_corr))
-                if strength > best_strength:
+                if best_strength is None or strength > best_strength:
                     best_strength = strength
                     best_lag = lag
                     best_sign = 1.0 if mean_corr >= 0 else -1.0
 
-            lag_strengths.append(best_strength)
+            window_strengths.append(best_strength)
             lag_choices.append(best_lag)
             lag_signs.append(best_sign)
             dynamic_graphs[window_index]["edges"].append(
                 {
                     "source": source,
                     "target": target,
-                    "strength": round(best_strength, 4),
+                    "strength": None if best_strength is None else round(best_strength, 4),
                     "best_lag": best_lag,
-                    "status": "supported" if best_strength >= 0.2 else "weak" if best_strength >= 0.08 else "rejected",
+                    "status": (
+                        TIME_SERIES_INSUFFICIENT if best_strength is None
+                        else "supported" if best_strength >= 0.2
+                        else "weak" if best_strength >= 0.08
+                        else "rejected"
+                    ),
                 }
             )
 
-        mean_strength = float(np.mean(lag_strengths)) if lag_strengths else 0.0
-        std_strength = float(np.std(lag_strengths)) if lag_strengths else 0.0
-        stability = _clamp_unit(1.0 - (std_strength / (mean_strength + 1e-6))) if lag_strengths else 0.0
+        # Strength and stability describe the windows that could be measured. Stability
+        # compares windows with each other, so it needs at least two of them.
+        valid = [value for value in window_strengths if value is not None]
+        enough = len(valid) >= TIME_SERIES_MIN_WINDOWS
+        mean_strength = float(np.mean(valid)) if valid else None
         valid_lags = [lag for lag in lag_choices if lag is not None]
         best_lag = int(round(float(np.mean(valid_lags)))) if valid_lags else None
-        non_zero_signs = [sign for sign in lag_signs if sign != 0.0]
-        direction_consistency = (
-            float(abs(np.mean(non_zero_signs))) if non_zero_signs else 0.0
-        )
-        status = "supported" if mean_strength >= 0.2 and stability >= 0.45 else "weak" if mean_strength >= 0.08 else "rejected"
+        if enough:
+            stability = _clamp_unit(1.0 - (float(np.std(valid)) / (mean_strength + 1e-6)))
+            signs = [sign for sign, value in zip(lag_signs, window_strengths) if value is not None]
+            direction_consistency = float(abs(np.mean(signs)))
+            status = "supported" if mean_strength >= 0.2 and stability >= 0.45 else "weak" if mean_strength >= 0.08 else "rejected"
+        else:
+            stability = direction_consistency = None
+            status = TIME_SERIES_INSUFFICIENT
 
         edge_stability.append(
             {
                 "source": source,
                 "target": target,
                 "best_lag": best_lag,
-                "mean_strength": round(mean_strength, 4),
-                "stability": round(stability, 4),
-                "direction_consistency": round(direction_consistency, 4),
-                "window_strengths": [round(value, 4) for value in lag_strengths],
+                "mean_strength": None if mean_strength is None else round(mean_strength, 4),
+                "stability": None if stability is None else round(stability, 4),
+                "direction_consistency": None if direction_consistency is None else round(direction_consistency, 4),
+                "window_strengths": [None if value is None else round(value, 4) for value in window_strengths],
+                "valid_windows": len(valid),
                 "status": status,
             }
         )
-        temporal_hints[(source, target)] = {
-            "strength": round(mean_strength, 4),
-            "best_lag": best_lag,
-            "details": f"Average lagged association across {len(lag_strengths)} rolling windows.",
-        }
+        if enough:
+            temporal_hints[(source, target)] = {
+                "strength": round(mean_strength, 4),
+                "best_lag": best_lag,
+                "details": (
+                    f"Average lagged association across the {len(valid)} of {len(window_strengths)} "
+                    "windows with enough observations."
+                ),
+            }
+
+    assessed = sum(1 for edge in edge_stability if edge["status"] != TIME_SERIES_INSUFFICIENT)
 
     diagnostics = [
         {
@@ -1262,6 +1674,16 @@ def analyze_time_series_graph(
                 if len(window_edges) == window_count
                 else f"Only {distinct_times} distinct timestamps, so fewer windows than the "
                 f"{window_count} requested could be formed."
+            ),
+        },
+        {
+            "label": "Edges with enough evidence",
+            "value": f"{assessed} of {len(edge_stability)}",
+            "status": "good" if assessed == len(edge_stability) else "watch",
+            "details": (
+                f"An edge is assessed when at least {TIME_SERIES_MIN_WINDOWS} windows hold three or more "
+                "lagged pairs for some entity. Windows without that are left out of strength and "
+                "stability; they are not counted as an association of zero."
             ),
         },
     ]

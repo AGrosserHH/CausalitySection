@@ -46,13 +46,13 @@
             <li v-for="edge in result.edge_stability || []" :key="`${edge.source}-${edge.target}`">
               <strong>{{ edge.source }} -> {{ edge.target }}</strong>
               <span> | {{ statusText(edge.status) }}</span>
-              <span> | lag {{ edge.best_lag ?? 'n/a' }}</span>
+              <span> | {{ lagText(edge) }}</span>
               <span> | strength {{ formatMetric(edge.mean_strength) }}</span>
               <span> | stability {{ formatMetric(edge.stability) }}</span>
               <span v-if="edge.window_strengths?.length"> | measured in {{ edge.valid_windows ?? 0 }} of {{ edge.window_strengths.length }} windows</span>
             </li>
           </ul>
-          <p class="card-note">Strength and stability use only the windows with enough observations. An edge needs at least two such windows to be classified.</p>
+          <p class="card-note">Strength and stability use only the windows with enough observations. An edge needs at least two such windows to be classified. The lag is the one most windows chose. Strength ignores the sign: an edge that is clearly positive in one window and clearly negative in another is reported as changing direction, not as supported. Missing values are not filled in.</p>
         </article>
 
         <article class="panel-card">
@@ -68,7 +68,7 @@
               </div>
               <ul class="compact-list">
                 <li v-for="edge in window.edges || []" :key="`${window.label}-${edge.source}-${edge.target}`">
-                  {{ edge.source }} -> {{ edge.target }} | {{ edge.status === 'insufficient_evidence' ? 'not enough observations' : formatMetric(edge.strength) }} | lag {{ edge.best_lag ?? 'n/a' }}
+                  {{ edge.source }} -> {{ edge.target }} | {{ edge.status === 'insufficient_evidence' ? 'not enough observations' : `${directionText(edge.direction)}${formatMetric(edge.strength)}` }} | lag {{ edge.best_lag ?? 'n/a' }}<template v-if="edge.pairs"> | {{ edge.pairs }} observed pairs</template>
                 </li>
               </ul>
             </div>
@@ -130,7 +130,29 @@ function formatMetric(value) {
 }
 
 function statusText(status) {
+  if (status === "direction_unstable") {
+    return "direction changes between windows"
+  }
   return status === "insufficient_evidence" ? "not enough evidence" : status
+}
+
+// The lag most windows chose, and in how many of them. Several lags chosen equally often are a tie:
+// none of them is "the" lag.
+function lagText(edge) {
+  const tied = edge.best_lag_tied || []
+  if (tied.length > 1) {
+    return `lag ${tied.join(" or ")} (tie)`
+  }
+  if (edge.best_lag === null || edge.best_lag === undefined) {
+    return "lag n/a"
+  }
+  const count = edge.lag_counts?.[edge.best_lag]
+  return count && edge.valid_windows > 1 ? `lag ${edge.best_lag} (${count} of ${edge.valid_windows} windows)` : `lag ${edge.best_lag}`
+}
+
+// Strength is a size. The sign of the association is shown next to it.
+function directionText(direction) {
+  return direction === 1 ? "+" : direction === -1 ? "−" : ""
 }
 </script>
 

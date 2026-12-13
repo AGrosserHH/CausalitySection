@@ -812,3 +812,8 @@ class CausalApiTests(APITestCase):
 		self.assertEqual(response.data["mode"], "time-series")
 		self.assertTrue(len(response.data["edge_stability"]) >= 1)
 		self.assertTrue(len(response.data["dynamic_graphs"]) >= 1)
+		# The response serializer drops what it does not name: these fields must reach the browser.
+		self.assertEqual(response.data["time_kind"], "timestamp")
+		self.assertTrue({"best_lag", "best_lag_tied", "lag_counts", "window_lags", "window_directions"} <= set(response.data["edge_stability"][0]))
+		self.assertTrue({"pairs", "direction"} <= set(response.data["dynamic_graphs"][0]["edges"][0]))
+		self.assertIn("Missing values", [item["label"] for item in response.data["diagnostics"]])

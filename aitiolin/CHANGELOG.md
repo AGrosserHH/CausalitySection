@@ -1,31 +1,5 @@
 # Changelog
 
-## Checks that refer to a reviewed comparison — 2026-12-11
-
-Not yet part of a tagged version. Adds one endpoint and one kind of record; no existing result
-changes.
-
-- Reviewed comparison: "Run checks for this comparison" checks a recorded comparison on its own
-  definition. The request names the run and nothing else, and the checks repeat that
-  comparison's calculation on the same rows, treatment values, coding, target population and
-  adjustment variables. Until now the only robustness checks were the dashboard under Run
-  Inference, which codes variables its own way and could not refer to a reviewed comparison.
-- Five checks: the other estimators that fit the comparison (flagged when the adjusted estimates
-  lie more than 15% of the largest one apart), 100 runs with the treatment shuffled, 20 runs with
-  an added noise variable, 20 runs on random 80% subsets, and the robustness value of Cinelli and
-  Hazlett (2020) for the linear outcome regression. Each states what it found, what it flags and
-  what it cannot show. On the Churn sample, month-to-month against two-year contracts, the
-  estimators range from -25.9 to -37.6 percentage points, which is flagged; the other checks pass.
-- `POST /api/analysis/checks/` with `run_id`. Refused with `stale_state` when the saved data, the
-  graph or the application changed after the comparison was recorded, and with `not_reproduced`
-  when the recorded estimate does not come out again. A descriptive difference has no checks.
-- The checks are recorded as `p1_checks` under the comparison's analysis key. Exporting them
-  includes the comparison, and the bundle still restores it.
-- The engine has `point_estimate`, the calculation behind the number `analyze` reports. A test
-  holds the two equal for every method and target population.
-- Not included: benchmarks of the robustness value against observed variables, a placebo outcome,
-  and the three repeated checks above 10,000 observations. The robustness dashboard is unchanged.
-
 ## Matching ties, label-independent edge checks and time-series evidence — 2026-12-11
 
 Not yet part of a tagged version. Results change for propensity matching with tied scores, for

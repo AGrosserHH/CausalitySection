@@ -99,15 +99,24 @@ def compare(request):
     if a['snapshot']['dag']!=b['snapshot']['dag']:diffs.append({'field':'dag','before':a['snapshot']['dag'],'after':b['snapshot']['dag']})
     # Two specifications that answer the same question on the same rows should land close
     # together. When they do not, the method or model is moving the answer; say so.
-    difference=eb['estimated_effect']-ea['estimated_effect'] if comparable else None;relative=None;disagreement=''
+    difference=eb['estimated_effect']-ea['estimated_effect'] if comparable else None;relative=None;disagreement='';within='';margin=None
     largest=max(abs(ea['estimated_effect']),abs(eb['estimated_effect']))
     if comparable and largest>0:
         relative=abs(difference)/largest
-        if relative>DISAGREEMENT_LIMIT:
+        # A share says little about estimates near zero: 0.000001 against 0.000002 is 50% apart. A difference
+        # smaller than one standard error a run recorded for itself is not a disagreement (same rule as the checks).
+        errors=[c['standard_error'] for c in (ea.get('confidence_interval') or {},eb.get('confidence_interval') or {})
+                if c.get('status')=='available' and isinstance(c.get('standard_error'),(int,float)) and c['standard_error']>0]
+        margin=max(errors) if errors else None
+        if relative>DISAGREEMENT_LIMIT and margin is not None and abs(difference)<=margin:
+            within=(f'The two estimates differ by {relative:.0%} of the larger one, but the difference is smaller than one standard '
+                    'error of the estimate (the larger of the two recorded). It is not treated as a disagreement.')
+        elif relative>DISAGREEMENT_LIMIT:
             disagreement=(f'These two specifications ask the same question of the same rows but differ by {relative:.0%} of the larger estimate '
                           f'(more than {DISAGREEMENT_LIMIT:.0%}). The result depends on the method or model: check overlap and balance in both runs, and report the range, not one number.')
     return reply({'comparable_scale_and_sample':comparable,'differences':diffs,'effects':[ea['estimated_effect'],eb['estimated_effect']],
                   'difference':difference,'relative_difference':relative,'disagreement':disagreement,
+                  'standard_error':margin,'within_uncertainty':within,
                   'note':'Specification comparison, not selection of a true graph. Different targets/data/samples suppress the numerical difference.'})
 
 @api_view(['POST'])

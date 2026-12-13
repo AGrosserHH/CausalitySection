@@ -230,16 +230,27 @@ the two treatment values, the coding, the target population and the adjustment v
 estimate it belongs to ("Run checks for this comparison" in the panel):
 
 - *Other estimators*: the estimators that fit the comparison, on the same rows. Adjusted
-  estimates that lie more than 15% of the largest one apart are flagged. The unadjusted
-  difference is listed for scale and kept out of the verdict.
+  estimates that lie more than 15% of the largest one apart are flagged, unless the whole
+  difference is smaller than one standard error of the estimate. The unadjusted difference is
+  listed for scale and kept out of the verdict.
 - *Shuffled treatment*: 100 runs with the treatment values shuffled between the rows. Flagged
   when the estimate does not stand out from what these runs return.
 - *Added noise variable*: 20 runs with a variable of pure noise as one more adjustment variable.
-  Flagged when the estimate moves by more than 15% of its size.
+  Flagged when the estimate moves by more than 15% of its size and by more than one standard
+  error.
 - *Random subsets*: 20 runs on a random 80% of the rows. Flagged when the direction changes.
 - *Unobserved confounder*: the robustness value of Cinelli and Hazlett (2020) for the linear
   outcome regression on the same rows, with a table of how far the estimate could move. It is a
-  number to judge, not a verdict, and says so when the comparison uses another model.
+  number to judge, not a verdict, and says so when the comparison uses another model and when
+  the regression fits the rows almost exactly.
+
+A share alone says little about an estimate close to zero: 0.000001 against 0.000002 is 50%
+apart. The two 15% rules therefore also require a difference of more than one standard error:
+the one recorded with the comparison, or, where it recorded none (matching has no interval, and
+an interval can be switched off), the classical standard error of the linear outcome regression
+on the same rows. Both numbers are in the message. `compare/` applies the same rule to two
+recorded runs, with the larger of their two recorded standard errors; without a recorded
+standard error the share alone decides. One standard error is a judgement call, like the 15%.
 
 The checks are refused when the saved data, the graph (its layout included) or the application
 changed after the comparison was recorded, and when the recorded estimate does not come out
@@ -354,7 +365,7 @@ Important behavior:
 - **How association is measured.** Two numbers: the absolute Pearson correlation. A number and a set of categories: the correlation ratio. Two sets of categories: Cramér's V. A yes/no column counts as a number. The partial check applies the same measure after controlling for up to four other variables, which it names. Categories enter as indicator columns, so no result depends on what a category is called or how the names sort. Text with more than 12 distinct values (an identifier, free text) is not assessed and is never used as a control.
 - The Identification panel shows DAG cycle status, admissibility checklist, adjustment sets, IV/frontdoor candidates, and sample/variation diagnostics. It sorts the paths between treatment and outcome into causal paths (which follow the arrows and carry the effect) and non-causal paths (backdoor paths and paths through a collider), and says which non-causal paths the adjustment set blocks. A collider keeps a path closed until it, or something it causes, is adjusted for. The verdict comes from d-separation over the whole graph; the lists show at most ten paths of up to six arrows each. "Minimal sets" is one smallest sufficient set, not every one.
 - The Robustness Dashboard shows estimator comparison, refuter results (placebo treatment, dummy outcome, random common cause, data subsample), linear sensitivity sweep, and an overall robustness score. Estimators that differ by more than 15% of the largest estimate are reported as disagreeing; the same limit applies when two Reviewed comparison runs of the same question are compared, and to the agent's `stable` verdict across competing graphs. The 15% is a judgement call, stated wherever it is applied.
-- Time Series mode requires a time column; an entity column is optional. It splits the time range into consecutive windows shared by all entities (each with about the same number of distinct timestamps), lags each entity's full history so a window keeps the earlier values it depends on, and returns per-edge lagged associations and stability scores across windows. These are lagged correlations, not causal tests. A window in which no entity has at least three lagged pairs is reported as not measurable and left out of strength and stability; it is not counted as an association of zero. An edge needs two measurable windows before it is classified, and is otherwise reported as `insufficient_evidence` with the number of windows that could be measured.
+- Time Series mode requires a time column; an entity column is optional. It splits the time range into consecutive windows shared by all entities (each with about the same number of distinct timestamps), lags each entity's full history so a window keeps the earlier values it depends on, and returns per-edge lagged associations and stability scores across windows. These are lagged correlations, not causal tests. A window in which no entity has at least three lagged pairs is reported as not measurable and left out of strength and stability; it is not counted as an association of zero. An edge needs two measurable windows before it is classified, and is otherwise reported as `insufficient_evidence` with the number of windows that could be measured. A numeric time column is never read as a timestamp: whole numbers from 1800 to 2200 are calendar years, any other numeric column is an ordered time index shown as it is (`time_kind` in the response says which). Missing values are not filled in; a lagged pair counts only when both of its values were observed, and each window reports its number of observed pairs. The lag of an edge is the one most windows chose (`lag_counts` has the distribution, `best_lag_tied` the lags when several were chosen equally often). Strength is the size of the association whatever its sign, so an edge whose association is at least 0.2 in two or more windows but positive in one and negative in another is reported as `direction_unstable`, not as supported.
 
 ## VS Code Shell Quickstart
 
@@ -387,7 +398,8 @@ Before analysis, the backend applies column-wise preprocessing:
 - Numeric-like strings are coerced to numeric.
 - Datetime-like values are converted to epoch seconds.
 - Remaining text/categorical columns are encoded to category codes.
-- `inf/-inf` values are replaced and missing numeric values are imputed (median fallback, else `0.0`).
+- `inf/-inf` values are replaced. Missing numbers are filled with the column's median, missing categories and yes/no values with the most frequent value (`0.0` where a column has no value at all).
+- Time Series mode fills nothing in: it counts observations, and a filled-in value is not one.
 
 This reduces failures from mixed column types and missing values during causal estimation.
 

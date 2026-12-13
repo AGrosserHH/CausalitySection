@@ -66,6 +66,11 @@ class LegacyEstimateEffectTests(SimpleTestCase):
         self.assertIn(first_line[:60].rstrip("."), message)
 
 
+WORLD_BANK_PANEL = (
+    Path(__file__).resolve().parents[2] / "examples" / "worldbank" / "worldbank_health_mortality_panel.csv"
+)
+
+
 class TimeSeriesWindowTests(SimpleTestCase):
     """Windows must be periods of time shared by all entities, not slices of rows."""
 
@@ -196,6 +201,222 @@ class TimeSeriesWindowTests(SimpleTestCase):
         self.assertEqual(result["requested_window_count"], 4)
         windows = next(d for d in result["diagnostics"] if d["label"] == "Windows")
         self.assertEqual(windows["status"], "watch")
+
+
+class PreprocessingMissingValueTests(SimpleTestCase):
+    """A missing value must neither stop the conversion nor become a category of its own."""
+
+    FRAME = pd.DataFrame({
+        "region": ["a", "b", None, "a", "b", "b"],
+        "flag": ["yes", "no", None, "yes", "yes", " "],
+        "amount": [1.0, None, 3.0, 4.0, 100.0, 2.0],
+    })
+
+    def test_a_text_column_with_a_missing_value_is_converted(self):
+        # This raised "float() argument must be a string or a real number, not 'NAType'".
+        encoded = preprocess_data_frame_for_causal(self.FRAME)
+        self.assertEqual(encoded.attrs["column_kinds"], {"region": "category", "flag": "boolean", "amount": "numeric"})
+        # The missing region becomes the most frequent one ("b"), the missing yes/no the most frequent answer.
+        self.assertEqual(encoded["region"].tolist(), [0.0, 1.0, 1.0, 0.0, 1.0, 1.0])
+        self.assertEqual(encoded["flag"].tolist(), [1.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+
+    def test_a_missing_category_is_never_a_code_between_two_categories(self):
+        # The median of the codes 0 and 1 is 0.5, which is no category at all.
+        encoded = preprocess_data_frame_for_causal(pd.DataFrame({"group": ["a", "b", None, None]}))
+        self.assertTrue(set(encoded["group"]) <= {0.0, 1.0}, encoded["group"].tolist())
+
+    def test_a_missing_number_is_still_filled_with_the_median(self):
+        self.assertEqual(preprocess_data_frame_for_causal(self.FRAME)["amount"].tolist(), [1.0, 3.0, 3.0, 4.0, 100.0, 2.0])
+
+    def test_without_imputation_missing_stays_missing(self):
+        encoded = preprocess_data_frame_for_causal(self.FRAME, impute=False)
+        self.assertEqual(encoded.isna().sum().to_dict(), {"region": 1, "flag": 2, "amount": 1})
+        self.assertEqual(encoded["region"].dropna().tolist(), [0.0, 1.0, 0.0, 1.0, 1.0])
+        self.assertEqual(encoded.attrs["column_kinds"]["region"], "category")
+
+    def test_the_world_bank_panel_no_longer_stops_the_conversion(self):
+        panel = pd.read_csv(WORLD_BANK_PANEL)
+        self.assertGreater(int(panel["region"].isna().sum()), 0)
+        encoded = preprocess_data_frame_for_causal(panel)
+        self.assertEqual(int(encoded.isna().sum().sum()), 0)
+
+
+class TimeSeriesTimeColumnTests(SimpleTestCase):
+    """A time column of numbers is not a count of nanoseconds since 1970."""
+
+    @staticmethod
+    def panel(times, entities=("u1", "u2", "u3")):
+        rng = np.random.default_rng(3)
+        rows = []
+        for entity in entities:
+            a_values = rng.normal(size=len(times))
+            for position, moment in enumerate(times):
+                rows.append({
+                    "when": moment, "entity": entity, "A": a_values[position],
+                    "B": a_values[position - 1] if position else 0.0,
+                })
+        return pd.DataFrame(rows)
+
+    def analyse(self, times):
+        return analyze_time_series_graph(
+            self.panel(times), [("A", "B")], time_column="when", entity_column="entity", window_count=3, max_lag=2,
+        )
+
+    @staticmethod
+    def coverage(result):
+        return next(d for d in result["diagnostics"] if d["label"] == "Time coverage")
+
+    def test_whole_numbers_from_1800_to_2200_are_calendar_years(self):
+        result = self.analyse(list(range(2000, 2012)))
+        self.assertEqual(result["time_kind"], "calendar_year")
+        self.assertEqual([(w["start"], w["end"]) for w in result["dynamic_graphs"]],
+                         [("2000", "2003"), ("2004", "2007"), ("2008", "2011")])
+        self.assertEqual(self.coverage(result)["value"], "2000 to 2011")
+        self.assertIn("calendar years", self.coverage(result)["details"])
+        # The year 2000 used to be shown as 1970-01-01T00:00:00.000002.
+        self.assertNotIn("1970", json.dumps(result["dynamic_graphs"]) + self.coverage(result)["value"])
+        self.assertEqual(result["edge_stability"][0]["best_lag"], 1)
+        self.assertEqual(result["edge_stability"][0]["status"], "supported")
+
+    def test_years_written_as_text_or_with_a_decimal_point_are_years_too(self):
+        for times in ([str(year) for year in range(2000, 2012)], [float(year) for year in range(2000, 2012)]):
+            result = self.analyse(times)
+            self.assertEqual(result["time_kind"], "calendar_year")
+            self.assertEqual(result["dynamic_graphs"][0]["start"], "2000")
+
+    def test_other_numbers_are_an_ordered_index_and_are_shown_as_they_are(self):
+        result = self.analyse(list(range(1, 13)))
+        self.assertEqual(result["time_kind"], "numeric_index")
+        self.assertEqual([(w["start"], w["end"]) for w in result["dynamic_graphs"]], [("1", "4"), ("5", "8"), ("9", "12")])
+        self.assertEqual(self.coverage(result)["value"], "1 to 12")
+        self.assertIn("not converted to dates", self.coverage(result)["details"])
+        halves = self.analyse([step / 2 for step in range(12)])
+        self.assertEqual((halves["dynamic_graphs"][0]["start"], halves["dynamic_graphs"][0]["end"]), ("0", "1.5"))
+
+    def test_dates_are_still_dates(self):
+        days = pd.date_range("2024-01-01", periods=12, freq="D")
+        for times in (list(days), [day.strftime("%Y-%m-%d") for day in days]):
+            result = self.analyse(times)
+            self.assertEqual(result["time_kind"], "timestamp")
+            self.assertEqual([(w["start"][:10], w["end"][:10]) for w in result["dynamic_graphs"]],
+                             [("2024-01-01", "2024-01-04"), ("2024-01-05", "2024-01-08"), ("2024-01-09", "2024-01-12")])
+
+    def test_the_world_bank_panel_is_labelled_with_its_years(self):
+        panel = pd.read_csv(WORLD_BANK_PANEL)
+        result = analyze_time_series_graph(
+            panel, [("health_expenditure_per_capita", "child_mortality_rate")],
+            time_column="year", entity_column="country", window_count=4, max_lag=2,
+        )
+        self.assertEqual(result["time_kind"], "calendar_year")
+        self.assertEqual([(w["start"], w["end"]) for w in result["dynamic_graphs"]],
+                         [("2000", "2005"), ("2006", "2010"), ("2011", "2016"), ("2017", "2021")])
+        self.assertEqual(self.coverage(result)["value"], "2000 to 2021")
+        missing = next(d for d in result["diagnostics"] if d["label"] == "Missing values")
+        expected = int(panel[["health_expenditure_per_capita", "child_mortality_rate"]].isna().sum().sum())
+        self.assertGreater(expected, 0)
+        self.assertEqual((missing["value"], missing["status"]), (expected, "watch"))
+
+
+class TimeSeriesMissingValueTests(SimpleTestCase):
+    """Only observed values count. A value filled in with the median of all periods is not one."""
+
+    def test_a_filled_in_value_is_not_an_observed_pair(self):
+        # A is observed on four days only. Filled with its median, it used to give five
+        # and six lagged pairs in the two windows, and the status "supported".
+        days = pd.date_range("2024-01-01", periods=12, freq="D")
+        rng = np.random.default_rng(4)
+        a_values = np.full(12, np.nan)
+        a_values[[0, 1, 6, 7]] = rng.normal(size=4)
+        frame = pd.DataFrame({"when": days, "A": a_values, "B": rng.normal(size=12)})
+        result = analyze_time_series_graph(frame, [("A", "B")], time_column="when", entity_column="", window_count=2, max_lag=1)
+        for window in result["dynamic_graphs"]:
+            edge = window["edges"][0]
+            self.assertEqual((edge["status"], edge["strength"], edge["pairs"]), ("insufficient_evidence", None, 0))
+        self.assertEqual(result["edge_stability"][0]["status"], "insufficient_evidence")
+        self.assertEqual(result["temporal_hints"], {})
+        missing = next(d for d in result["diagnostics"] if d["label"] == "Missing values")
+        self.assertEqual((missing["value"], missing["status"]), (8, "watch"))
+        self.assertIn("not filled in", missing["details"])
+
+    def test_each_window_reports_its_observed_pairs(self):
+        frame = TimeSeriesWindowTests.panel(["u1", "u2", "u3"], 12)
+        complete = analyze_time_series_graph(frame, [("A", "B")], time_column="timestamp", entity_column="entity", window_count=3, max_lag=2)
+        # Three entities and four days per window. The first day of the first window has no day before it.
+        self.assertEqual([w["edges"][0]["pairs"] for w in complete["dynamic_graphs"]], [9, 12, 12])
+        self.assertEqual(next(d for d in complete["diagnostics"] if d["label"] == "Missing values")["status"], "good")
+        # One missing source value removes exactly the pair it belongs to.
+        frame.loc[(frame["entity"] == "u1") & (frame["timestamp"] == "2024-01-06"), "A"] = np.nan
+        result = analyze_time_series_graph(frame, [("A", "B")], time_column="timestamp", entity_column="entity", window_count=3, max_lag=2)
+        self.assertEqual([w["edges"][0]["pairs"] for w in result["dynamic_graphs"]], [9, 11, 12])
+        self.assertEqual([w["edges"][0]["best_lag"] for w in result["dynamic_graphs"]], [1, 1, 1])
+        self.assertAlmostEqual(result["dynamic_graphs"][1]["edges"][0]["strength"], 1.0, places=6)
+
+
+class TimeSeriesLagAndDirectionTests(SimpleTestCase):
+    """The lag is the one most windows chose, and a relationship that reverses is not supported."""
+
+    @staticmethod
+    def series(parts, days=40):
+        """One series; in window k, B is ``sign`` times the value A had ``lag`` days earlier."""
+        rng = np.random.default_rng(8)
+        total = days * len(parts)
+        a_values = rng.normal(size=total)
+        b_values = np.zeros(total)
+        for window, (lag, sign) in enumerate(parts):
+            for day in range(window * days, (window + 1) * days):
+                if day >= lag:
+                    b_values[day] = sign * a_values[day - lag]
+        return pd.DataFrame({"when": pd.date_range("2020-01-01", periods=total, freq="D"), "A": a_values, "B": b_values})
+
+    def analyse(self, parts):
+        return analyze_time_series_graph(
+            self.series(parts), [("A", "B")], time_column="when", entity_column="", window_count=len(parts), max_lag=3,
+        )
+
+    def test_a_relationship_that_reverses_is_not_supported_and_gets_no_lag_in_between(self):
+        # Lag 1 and positive in the first window, lag 3 and negative in the second. This was
+        # reported as lag 2, strength 1, stability 1, "supported".
+        result = self.analyse([(1, 1), (3, -1)])
+        edge = result["edge_stability"][0]
+        self.assertEqual(edge["window_lags"], [1, 3])
+        self.assertEqual(edge["window_directions"], [1, -1])
+        self.assertIsNone(edge["best_lag"])
+        self.assertEqual(edge["best_lag_tied"], [1, 3])
+        self.assertEqual(edge["lag_counts"], {"1": 1, "3": 1})
+        self.assertEqual(edge["status"], "direction_unstable")
+        self.assertAlmostEqual(edge["mean_strength"], 1.0, places=3)
+        self.assertEqual(edge["direction_consistency"], 0.0)
+        # Such an edge must not support the graph elsewhere in the application.
+        self.assertNotIn(("A", "B"), result["temporal_hints"])
+        self.assertEqual([w["edges"][0]["direction"] for w in result["dynamic_graphs"]], [1, -1])
+        changing = next(d for d in result["diagnostics"] if d["label"] == "Edges that change direction")
+        self.assertEqual((changing["value"], changing["status"]), (1, "watch"))
+
+    def test_the_lag_is_the_one_most_windows_chose(self):
+        result = self.analyse([(1, 1), (1, 1), (3, 1)])
+        edge = result["edge_stability"][0]
+        # The average of 1, 1 and 3 rounds to 2, a lag no window chose.
+        self.assertEqual(edge["window_lags"], [1, 1, 3])
+        self.assertEqual(edge["best_lag"], 1)
+        self.assertEqual(edge["best_lag_tied"], [])
+        self.assertEqual(edge["lag_counts"], {"1": 2, "3": 1})
+        self.assertEqual(edge["status"], "supported")
+        self.assertEqual(result["temporal_hints"][("A", "B")]["best_lag"], 1)
+        changing = next(d for d in result["diagnostics"] if d["label"] == "Edges that change direction")
+        self.assertEqual((changing["value"], changing["status"]), (0, "good"))
+
+    def test_a_weak_window_of_the_other_sign_is_not_a_reversal(self):
+        # Clear and positive in the first half, close to nothing (and slightly negative) in the second.
+        rng = np.random.default_rng(0)
+        a_values = rng.normal(size=400)
+        b_values = np.zeros(400)
+        b_values[1:200] = a_values[0:199]
+        b_values[200:] = -0.1 * a_values[199:399] + rng.normal(size=200)
+        frame = pd.DataFrame({"when": pd.date_range("2020-01-01", periods=400, freq="D"), "A": a_values, "B": b_values})
+        edge = analyze_time_series_graph(frame, [("A", "B")], time_column="when", entity_column="", window_count=2, max_lag=3)["edge_stability"][0]
+        self.assertEqual(edge["window_directions"], [1, -1])
+        self.assertLess(edge["window_strengths"][1], 0.2)
+        self.assertEqual(edge["status"], "weak")
 
 
 class EdgeVerifierTextColumnTests(SimpleTestCase):

@@ -24,6 +24,13 @@ CHECKS_SCHEMA = 'aitiolin.p1.checks.v1'
 # so is an estimate that a variable of pure noise moves by more than this share of its size.
 # A judgement call, stated in the messages themselves.
 AGREEMENT_LIMIT = 0.15
+# A share says little about an estimate near zero: 0.000001 against 0.000002 is 50% apart.
+# A difference is therefore flagged only when it is also larger than one standard error of
+# the estimate, the precision with which the effect itself is known. One, not the two of a
+# 95% interval: estimators run on the same rows share their sampling error, so they can
+# differ by less than an interval and still answer differently. Also a judgement call.
+# Above this t^2/df the linear regression fits the rows almost exactly (partial R2 > 0.999999).
+NEAR_EXACT_FIT = 1e6
 PLACEBO_REPETITIONS = 100
 PLACEBO_LEVEL = 0.05
 STABILITY_REPETITIONS = 20
@@ -63,6 +70,63 @@ def _wording(spec):
             lambda low, high: f'from {_number(low)} to {_number(high)} {unit}')
 
 
+def _size(spec):
+    """A formatter for the size of a difference: no sign, in the units of the comparison."""
+    if spec['outcome_kind'] == 'binary':
+        return lambda value: f'{abs(value) * 100:.2f} percentage points'
+    return lambda value: f'{_number(abs(value)).lstrip("+")} {spec["units"]}'
+
+
+def _linear_fit(d):
+    """Ordinary least squares of the outcome on the treatment and the adjustment variables.
+
+    Returns the estimate for the comparison's contrast, its classical standard error and the
+    residual degrees of freedom, or None where the regression cannot be fitted.
+    """
+    rows = len(d.t)
+    design = np.column_stack([np.ones(rows), d.t, d.x])
+    if rows <= design.shape[1] + 5 or np.linalg.matrix_rank(design) < design.shape[1]:
+        return None
+    fit = sm.OLS(d.y, design).fit()
+    spec = d.spec
+    step = 1.0 if spec['treatment_kind'] == 'categorical' else float(spec['treatment_value'] - spec['control_value'])
+    estimate, standard_error = float(fit.params[1] * step), float(fit.bse[1] * abs(step))
+    freedom = float(fit.df_resid)
+    if not np.isfinite([estimate, standard_error]).all() or standard_error <= 0 or freedom <= 0:
+        return None
+    return estimate, standard_error, freedom
+
+
+def _margin(d, recorded=None):
+    """One standard error of the estimate: the size below which a difference is not flagged.
+
+    The standard error the comparison recorded for itself. Where it recorded none (matching
+    has no interval, and an interval can be switched off), the classical standard error of
+    the linear outcome regression on the same rows. None where neither exists.
+    """
+    interval = (recorded or {}).get('confidence_interval') or {}
+    error = interval.get('standard_error')
+    if interval.get('status') == 'available' and isinstance(error, (int, float)) and np.isfinite(error) and error > 0:
+        return {'value': float(error), 'source': 'recorded_interval', 'label': 'as recorded with the comparison'}
+    fit = _linear_fit(d)
+    if fit is None:
+        return None
+    return {'value': fit[1], 'source': 'linear_regression', 'label': 'from the linear outcome regression on the same rows'}
+
+
+def _robustness_value(f_squared):
+    """(sqrt(f^4 + 4 f^2) - f^2) / 2, written so that it survives a large f^2.
+
+    As written in this line the two terms are nearly equal for a large f^2, and above about
+    1e16 their difference is lost entirely: an almost exact fit reported 0% where the answer
+    is 100%. Multiplying by the conjugate gives the same value without a subtraction.
+    """
+    if not f_squared > 0:
+        return 0.0
+    with np.errstate(over='ignore', divide='ignore'):
+        return float(2.0 / (np.sqrt(1.0 + np.float64(4.0) / np.float64(f_squared)) + 1.0))
+
+
 def _repeat(variants):
     """Estimate every variant of the prepared rows. One that cannot be estimated is counted, not hidden."""
     values, failed = [], 0
@@ -90,7 +154,7 @@ def _too_many_failures(base, repetitions, failed):
                         'too many to draw a conclusion from the rest.')}
 
 
-def estimator_agreement(d, baseline):
+def estimator_agreement(d, baseline, margin=None):
     """The other estimators that fit this comparison, on the same rows and adjustment variables."""
     spec = d.spec
     show, span = _wording(spec)
@@ -152,18 +216,32 @@ def estimator_agreement(d, baseline):
     highest = max(usable, key=lambda entry: entry['estimated_effect'])
     low, high = lowest['estimated_effect'], highest['estimated_effect']
     largest = max(abs(low), abs(high))
-    relative = (high - low) / largest if largest > 0 else 0.0
-    if relative > AGREEMENT_LIMIT:
+    spread = float(high - low)
+    relative = spread / largest if largest > 0 else 0.0
+    size = _size(spec)
+    within = relative > AGREEMENT_LIMIT and margin is not None and spread <= margin['value']
+    uncertainty = {'margin': None if margin is None else float(margin['value']),
+                   'margin_source': None if margin is None else margin['source'], 'within_margin': bool(within)}
+    if within:
+        status = 'no_flagged_problem'
+        summary = (f'The {len(usable)} adjusted estimators differ by {relative:.0%} of the largest estimate '
+                   f'({span(low, high)}), but that difference of {size(spread)} is smaller than one standard error '
+                   f'of the estimate ({size(margin["value"])}, {margin["label"]}). It is not flagged: the '
+                   'difference is small against the precision of the estimate itself.')
+    elif relative > AGREEMENT_LIMIT:
         status = 'warning'
         summary = (f'The {len(usable)} adjusted estimators differ by {relative:.0%} of the largest estimate '
                    f'(more than {AGREEMENT_LIMIT:.0%}): from {show(low)} ({lowest["label"]}) to {show(high)} '
                    f'({highest["label"]}). The choice of method is moving the answer. Check overlap and balance, '
                    'and report the range, not one number.')
+        if margin is not None:
+            summary += (f' The difference of {size(spread)} is larger than one standard error of the estimate '
+                        f'({size(margin["value"])}, {margin["label"]}).')
     else:
         status = 'no_flagged_problem'
         summary = (f'The {len(usable)} adjusted estimators that fit this comparison agree within {relative:.0%} of '
                    f'the largest estimate ({span(low, high)}).')
-    return {**base, 'status': status, 'estimates': estimates, 'spread': float(high - low),
+    return {**base, **uncertainty, 'status': status, 'estimates': estimates, 'spread': spread,
             'relative_spread': float(relative), 'summary': summary + trailer}
 
 
@@ -207,7 +285,7 @@ def placebo_treatment(d, baseline, rng):
             'as_extreme': as_extreme, 'p_value': float(p_value), 'level': PLACEBO_LEVEL}
 
 
-def random_covariate(d, baseline, rng):
+def random_covariate(d, baseline, rng, margin=None):
     """Adjust additionally for a variable of pure noise, which should change nothing."""
     spec = d.spec
     show, span = _wording(spec)
@@ -231,19 +309,33 @@ def random_covariate(d, baseline, rng):
     low, high = float(values.min()), float(values.max())
     largest_change = float(np.abs(values - baseline).max())
     numbers = {'repetitions': STABILITY_REPETITIONS, 'successful': int(len(values)), 'minimum': low, 'maximum': high,
-               'largest_change': largest_change, 'relative_change': None}
+               'largest_change': largest_change, 'relative_change': None,
+               'margin': None if margin is None else float(margin['value']),
+               'margin_source': None if margin is None else margin['source'], 'within_margin': False}
+    size = _size(spec)
     if baseline == 0:
         return {**base, **numbers, 'status': 'information',
                 'summary': (f'The recorded estimate is exactly zero, so a change cannot be given as a share of it. '
                             f'With a noise variable added the estimate ranged {span(low, high)}.')}
     relative = largest_change / abs(baseline)
     numbers['relative_change'] = float(relative)
+    if relative > AGREEMENT_LIMIT and margin is not None and largest_change <= margin['value']:
+        numbers['within_margin'] = True
+        return {**base, **numbers, 'status': 'no_flagged_problem',
+                'summary': (f'Adjusting additionally for a variable of pure noise moved the estimate by up to '
+                            f'{relative:.0%} of its size ({len(values)} draws, {span(low, high)}; recorded: '
+                            f'{show(baseline)}), but the largest change of {size(largest_change)} is smaller than '
+                            f'one standard error of the estimate ({size(margin["value"])}, {margin["label"]}). '
+                            'It is not flagged: the change is small against the precision of the estimate itself.')}
     if relative > AGREEMENT_LIMIT:
         return {**base, **numbers, 'status': 'warning',
                 'summary': (f'Adjusting additionally for a variable of pure noise moved the estimate by up to '
                             f'{relative:.0%} of its size (more than {AGREEMENT_LIMIT:.0%}; {len(values)} draws, '
                             f'{span(low, high)}; recorded: {show(baseline)}). An estimate that reacts to noise '
-                            'depends heavily on the exact model.')}
+                            'depends heavily on the exact model.'
+                            + ('' if margin is None else
+                               f' The largest change of {size(largest_change)} is larger than one standard error '
+                               f'of the estimate ({size(margin["value"])}, {margin["label"]}).'))}
     return {**base, **numbers, 'status': 'no_flagged_problem',
             'summary': (f'Adjusting additionally for a variable of pure noise moved the estimate by at most '
                         f'{relative:.1%} of its size ({len(values)} draws, {span(low, high)}).')}
@@ -313,21 +405,15 @@ def unobserved_confounding(d, baseline):
             'question': 'How strong would an unobserved confounder have to be?',
             'model': 'Linear regression of the outcome on the treatment and the adjustment variables, same rows, '
                      'no treatment interactions'}
-    rows = len(d.t)
-    design = np.column_stack([np.ones(rows), d.t, d.x])
-    unavailable = {**base, 'status': 'unavailable',
-                   'summary': 'Not assessed: the linear outcome regression cannot be fitted on these rows.'}
-    if rows <= design.shape[1] + 5 or np.linalg.matrix_rank(design) < design.shape[1]:
-        return unavailable
-    fit = sm.OLS(d.y, design).fit()
-    step = 1.0 if spec['treatment_kind'] == 'categorical' else float(spec['treatment_value'] - spec['control_value'])
-    estimate, standard_error = float(fit.params[1] * step), float(fit.bse[1] * abs(step))
-    freedom = float(fit.df_resid)
-    if not np.isfinite([estimate, standard_error]).all() or standard_error <= 0 or freedom <= 0:
-        return unavailable
+    fit = _linear_fit(d)
+    if fit is None:
+        return {**base, 'status': 'unavailable',
+                'summary': 'Not assessed: the linear outcome regression cannot be fitted on these rows.'}
+    estimate, standard_error, freedom = fit
     t_value = estimate / standard_error
     f_squared = t_value ** 2 / freedom
-    robustness_value = float(0.5 * (np.sqrt(f_squared ** 2 + 4 * f_squared) - f_squared))
+    robustness_value = _robustness_value(f_squared)
+    near_exact = bool(f_squared > NEAR_EXACT_FIT)
     partial_r2 = float(t_value ** 2 / (t_value ** 2 + freedom))
     direction = 1.0 if estimate >= 0 else -1.0
     points = []
@@ -344,7 +430,11 @@ def unobserved_confounding(d, baseline):
                    + f'; estimate {show(baseline)}), so read this as a statement about the linear regression.')
     if spec['outcome_kind'] == 'binary':
         detail += ' For a yes/no outcome this is the linear probability model.'
+    if near_exact:
+        detail += (' The linear regression fits these rows almost exactly, which observed data rarely do. Check '
+                   'that the outcome is not calculated from the treatment or from an adjustment variable.')
     return {**base, 'status': 'information', 'detail': detail, 'same_model_as_recorded': same_model,
+            'near_exact_fit': near_exact,
             'estimated_effect': estimate, 'standard_error': standard_error, 'degrees_of_freedom': freedom,
             't_value': float(t_value), 'robustness_value': robustness_value, 'partial_r2_treatment_outcome': partial_r2,
             'points': points,
@@ -375,9 +465,10 @@ def run_checks(frame, dag, supplied, recorded=None):
                                 'not refer to it. Run the comparison again, then check it.', 'not_reproduced')
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
-        checks = [estimator_agreement(d, baseline),
+        margin = _margin(d, recorded)
+        checks = [estimator_agreement(d, baseline, margin),
                   placebo_treatment(d, baseline, np.random.default_rng([spec['seed'], 1])),
-                  random_covariate(d, baseline, np.random.default_rng([spec['seed'], 2])),
+                  random_covariate(d, baseline, np.random.default_rng([spec['seed'], 2]), margin),
                   data_subsample(d, baseline, np.random.default_rng([spec['seed'], 3])),
                   unobserved_confounding(d, baseline)]
     assessed = [check for check in checks if check['status'] in {'no_flagged_problem', 'warning'}]

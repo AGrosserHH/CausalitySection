@@ -59,7 +59,13 @@ def normalize_binary_outcome(data_frame: pd.DataFrame, outcome_name: str) -> pd.
     return data_frame
 
 
-def preprocess_data_frame_for_causal(data_frame: pd.DataFrame) -> pd.DataFrame:
+def preprocess_data_frame_for_causal(data_frame: pd.DataFrame, impute: bool = True) -> pd.DataFrame:
+    """Turn every column into numbers.
+
+    With ``impute`` a missing value is replaced by the column's median, or by its most
+    frequent value for categories and yes/no columns. Without it, missing stays missing,
+    which is what an analysis needs that counts observations, such as the time-series mode.
+    """
     processed = data_frame.copy()
 
     true_tokens = {"true", "t", "yes", "y", "1", "on"}
@@ -87,10 +93,11 @@ def preprocess_data_frame_for_causal(data_frame: pd.DataFrame) -> pd.DataFrame:
         non_empty = normalized_lower[normalized_lower.notna() & (normalized_lower != "")]
 
         if not non_empty.empty and non_empty.isin(boolean_tokens).all():
-            bool_numeric = normalized_lower.map(
-                lambda value: 1.0 if value in true_tokens else 0.0 if value in false_tokens else pd.NA
+            # A mapping, unlike a function, is never asked about a missing value: it stays missing.
+            as_numbers = normalized_lower.map(
+                {**dict.fromkeys(true_tokens, 1.0), **dict.fromkeys(false_tokens, 0.0)}
             )
-            processed[column] = bool_numeric.astype("float")
+            processed[column] = pd.to_numeric(as_numbers, errors="coerce").astype("float")
             kinds[column] = "boolean"
             continue
 
@@ -113,11 +120,14 @@ def preprocess_data_frame_for_causal(data_frame: pd.DataFrame) -> pd.DataFrame:
 
         cleaned = normalized_text.replace({"": pd.NA, "nan": pd.NA, "none": pd.NA, "null": pd.NA})
         categories = cleaned.astype("category")
-        category_codes = categories.cat.codes.replace(-1, pd.NA).astype("float")
-        processed[column] = category_codes
+        # cat.codes marks a missing value with -1. It stays missing: it is not a category.
+        # (Replacing -1 by pd.NA and converting to float raised a TypeError, so any text
+        # column with one missing value stopped the whole analysis.)
+        category_codes = categories.cat.codes.astype("float")
+        processed[column] = category_codes.where(category_codes >= 0)
         kinds[column] = "category"
 
-    processed = processed.replace([float("inf"), float("-inf")], pd.NA)
+    processed = processed.replace([float("inf"), float("-inf")], np.nan)
 
     for column in processed.columns:
         series = processed[column]
@@ -125,11 +135,16 @@ def preprocess_data_frame_for_causal(data_frame: pd.DataFrame) -> pd.DataFrame:
             continue
 
         numeric_series = pd.to_numeric(series, errors="coerce")
-        if numeric_series.notna().any():
-            median_value = float(numeric_series.median())
-            processed[column] = numeric_series.fillna(median_value)
-        else:
+        if not impute:
+            processed[column] = numeric_series
+        elif not numeric_series.notna().any():
             processed[column] = numeric_series.fillna(0.0)
+        elif kinds.get(column) in {"category", "boolean"}:
+            # The median of category codes can fall between two categories. The most
+            # frequent category is a value the column really takes.
+            processed[column] = numeric_series.fillna(float(numeric_series.mode().iloc[0]))
+        else:
+            processed[column] = numeric_series.fillna(float(numeric_series.median()))
 
     processed.attrs["column_kinds"] = kinds
     return processed
@@ -1456,6 +1471,32 @@ def build_admissibility_summary(
 # with a measurable lagged association before it gets a strength, stability and status.
 TIME_SERIES_MIN_WINDOWS = 2
 TIME_SERIES_INSUFFICIENT = "insufficient_evidence"
+# A lagged association of at least this size counts as clear, in one window or on average.
+TIME_SERIES_CLEAR = 0.2
+# Clear in two or more windows, but positive in one and negative in another.
+TIME_SERIES_DIRECTION_UNSTABLE = "direction_unstable"
+
+
+def _read_time_column(values: pd.Series):
+    """The order values of a time column, what they are, and how to show one of them.
+
+    pd.to_datetime reads a number as nanoseconds since 1970, which turned the year 2000
+    into two microseconds past midnight on 1 January 1970. Numbers are therefore never
+    passed to it. Whole numbers from 1800 to 2200 are calendar years; any other numeric
+    column is an ordered time index and is shown as it is, not as a date.
+    """
+    if not pd.api.types.is_bool_dtype(values):
+        as_numbers = pd.to_numeric(values, errors="coerce").astype("float")
+        observed = as_numbers[values.notna()]
+        if len(observed) and bool(np.isfinite(observed).all()):
+            whole = bool((observed % 1 == 0).all())
+            if whole and bool(observed.between(1800, 2200).all()):
+                return as_numbers, "calendar_year", lambda value: str(int(value))
+            if pd.api.types.is_numeric_dtype(values):
+                return as_numbers, "numeric_index", (
+                    lambda value: str(int(value)) if float(value).is_integer() else repr(float(value))
+                )
+    return pd.to_datetime(values, errors="coerce", utc=True), "timestamp", lambda value: value.isoformat()
 
 
 def analyze_time_series_graph(
@@ -1470,7 +1511,7 @@ def analyze_time_series_graph(
         raise ValueError(f"Time column '{time_column}' was not found in the dataset.")
 
     working = raw_data_frame.copy()
-    parsed_time = pd.to_datetime(working[time_column], errors="coerce", utc=True)
+    parsed_time, time_kind, time_label = _read_time_column(working[time_column])
     if float(parsed_time.notna().mean()) < 0.8:
         raise ValueError("Time-series mode requires a parsable timestamp column for most rows.")
 
@@ -1482,7 +1523,9 @@ def analyze_time_series_graph(
     else:
         entity_series = pd.Series(["global"] * len(working), index=working.index, dtype="string")
 
-    numeric = preprocess_data_frame_for_causal(working)
+    # Missing values stay missing. Filled with the median of all periods, a value would
+    # be shaped by later observations and would count as an observed lagged pair.
+    numeric = preprocess_data_frame_for_causal(working, impute=False)
     numeric["__time__"] = parsed_time
     numeric["__entity__"] = entity_series
     # Rows without a parsable timestamp cannot be placed in a window or lagged.
@@ -1512,8 +1555,8 @@ def analyze_time_series_graph(
         window_edges.append(
             {
                 "label": f"Window {index + 1}",
-                "start": window_times.min().isoformat(),
-                "end": window_times.max().isoformat(),
+                "start": time_label(window_times.min()),
+                "end": time_label(window_times.max()),
                 "rows": rows,
             }
         )
@@ -1557,9 +1600,11 @@ def analyze_time_series_graph(
             best_strength: float | None = None
             best_lag = None
             best_sign = 0.0
+            best_pairs = 0
 
             for lag in range(1, max_lag + 1):
                 correlations: list[float] = []
+                pairs = 0
                 window_pairs = pd.DataFrame(
                     {
                         "source": lagged_sources[lag].loc[rows],
@@ -1575,6 +1620,7 @@ def analyze_time_series_graph(
                     if corr is None or pd.isna(corr):
                         continue
                     correlations.append(float(corr))
+                    pairs += len(aligned.index)
 
                 if not correlations:
                     continue
@@ -1585,6 +1631,7 @@ def analyze_time_series_graph(
                     best_strength = strength
                     best_lag = lag
                     best_sign = 1.0 if mean_corr >= 0 else -1.0
+                    best_pairs = pairs
 
             window_strengths.append(best_strength)
             lag_choices.append(best_lag)
@@ -1595,9 +1642,12 @@ def analyze_time_series_graph(
                     "target": target,
                     "strength": None if best_strength is None else round(best_strength, 4),
                     "best_lag": best_lag,
+                    # Observed lagged pairs behind this strength. Missing values are not filled in.
+                    "pairs": best_pairs,
+                    "direction": None if best_strength is None else int(best_sign),
                     "status": (
                         TIME_SERIES_INSUFFICIENT if best_strength is None
-                        else "supported" if best_strength >= 0.2
+                        else "supported" if best_strength >= TIME_SERIES_CLEAR
                         else "weak" if best_strength >= 0.08
                         else "rejected"
                     ),
@@ -1610,12 +1660,33 @@ def analyze_time_series_graph(
         enough = len(valid) >= TIME_SERIES_MIN_WINDOWS
         mean_strength = float(np.mean(valid)) if valid else None
         valid_lags = [lag for lag in lag_choices if lag is not None]
-        best_lag = int(round(float(np.mean(valid_lags)))) if valid_lags else None
+        # The lag most windows chose. The average of the lags can name one that no window
+        # chose: lag 1 in one window and lag 3 in the other gave "lag 2".
+        lag_counts = {lag: valid_lags.count(lag) for lag in sorted(set(valid_lags))}
+        most = max(lag_counts.values(), default=0)
+        leading = [lag for lag, count in lag_counts.items() if count == most]
+        best_lag = leading[0] if len(leading) == 1 else None
+        window_directions = [
+            None if value is None else int(sign) for sign, value in zip(lag_signs, window_strengths)
+        ]
         if enough:
             stability = _clamp_unit(1.0 - (float(np.std(valid)) / (mean_strength + 1e-6)))
-            signs = [sign for sign, value in zip(lag_signs, window_strengths) if value is not None]
+            signs = [direction for direction in window_directions if direction is not None]
             direction_consistency = float(abs(np.mean(signs)))
-            status = "supported" if mean_strength >= 0.2 and stability >= 0.45 else "weak" if mean_strength >= 0.08 else "rejected"
+            # Strength is the size of the association, whatever its sign. An association that
+            # is clear in two windows but positive in one and negative in the other has a high
+            # and steady strength, and is still not one stable relationship.
+            clear_directions = {
+                direction for direction, value in zip(window_directions, window_strengths)
+                if value is not None and value >= TIME_SERIES_CLEAR
+            }
+            if len(clear_directions) > 1:
+                status = TIME_SERIES_DIRECTION_UNSTABLE
+            else:
+                status = (
+                    "supported" if mean_strength >= TIME_SERIES_CLEAR and stability >= 0.45
+                    else "weak" if mean_strength >= 0.08 else "rejected"
+                )
         else:
             stability = direction_consistency = None
             status = TIME_SERIES_INSUFFICIENT
@@ -1625,6 +1696,11 @@ def analyze_time_series_graph(
                 "source": source,
                 "target": target,
                 "best_lag": best_lag,
+                # More than one entry: these lags were chosen equally often, and none is "the" lag.
+                "best_lag_tied": leading if len(leading) > 1 else [],
+                "lag_counts": {str(lag): count for lag, count in lag_counts.items()},
+                "window_lags": lag_choices,
+                "window_directions": window_directions,
                 "mean_strength": None if mean_strength is None else round(mean_strength, 4),
                 "stability": None if stability is None else round(stability, 4),
                 "direction_consistency": None if direction_consistency is None else round(direction_consistency, 4),
@@ -1633,7 +1709,7 @@ def analyze_time_series_graph(
                 "status": status,
             }
         )
-        if enough:
+        if enough and status != TIME_SERIES_DIRECTION_UNSTABLE:
             temporal_hints[(source, target)] = {
                 "strength": round(mean_strength, 4),
                 "best_lag": best_lag,
@@ -1644,6 +1720,17 @@ def analyze_time_series_graph(
             }
 
     assessed = sum(1 for edge in edge_stability if edge["status"] != TIME_SERIES_INSUFFICIENT)
+    reversing = sum(1 for edge in edge_stability if edge["status"] == TIME_SERIES_DIRECTION_UNSTABLE)
+    analysed_columns = sorted({name for edge in edges for name in edge if name in numeric.columns})
+    missing_values = int(numeric[analysed_columns].isna().sum().sum()) if analysed_columns else 0
+    coverage_details = {
+        "timestamp": "Observed timestamp range across the dataset.",
+        "calendar_year": "The time column holds whole numbers from 1800 to 2200 and is read as calendar years.",
+        "numeric_index": (
+            "The time column is numeric. It is used as an ordered time index and is not "
+            "converted to dates."
+        ),
+    }[time_kind]
 
     diagnostics = [
         {
@@ -1660,9 +1747,18 @@ def analyze_time_series_graph(
         },
         {
             "label": "Time coverage",
-            "value": f"{parsed_time.min().isoformat()} to {parsed_time.max().isoformat()}",
+            "value": f"{time_label(parsed_time.min())} to {time_label(parsed_time.max())}",
             "status": "good",
-            "details": "Observed timestamp range across the dataset.",
+            "details": coverage_details,
+        },
+        {
+            "label": "Missing values",
+            "value": missing_values,
+            "status": "good" if missing_values == 0 else "watch",
+            "details": (
+                "Missing values in the variables of the graph. They are not filled in: a lagged "
+                "pair counts only when both of its values were observed."
+            ),
         },
         {
             "label": "Windows",
@@ -1686,11 +1782,22 @@ def analyze_time_series_graph(
                 "stability; they are not counted as an association of zero."
             ),
         },
+        {
+            "label": "Edges that change direction",
+            "value": reversing,
+            "status": "good" if reversing == 0 else "watch",
+            "details": (
+                f"Edges whose lagged association is at least {TIME_SERIES_CLEAR} in two or more windows "
+                "but positive in one and negative in another. Strength ignores the sign, so "
+                "these are not classified as supported."
+            ),
+        },
     ]
 
     return {
         "mode": "time-series",
         "time_column": time_column,
+        "time_kind": time_kind,
         "entity_column": entity_column,
         "window_count": len(window_edges),
         "requested_window_count": window_count,

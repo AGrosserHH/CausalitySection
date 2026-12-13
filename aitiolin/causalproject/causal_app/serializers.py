@@ -356,7 +356,13 @@ class TimeSeriesAnalysisRequestSerializer(serializers.Serializer):
 class TimeSeriesEdgeStabilitySerializer(serializers.Serializer):
     source = serializers.CharField()
     target = serializers.CharField()
+    # The lag most windows chose. Null when several lags were chosen equally often
+    # (then best_lag_tied lists them) or when no window could be measured.
     best_lag = serializers.IntegerField(required=False, allow_null=True)
+    best_lag_tied = serializers.ListField(child=serializers.IntegerField(), default=list)
+    lag_counts = serializers.DictField(child=serializers.IntegerField(), default=dict)
+    window_lags = serializers.ListField(child=serializers.IntegerField(allow_null=True), default=list)
+    window_directions = serializers.ListField(child=serializers.IntegerField(allow_null=True), default=list)
     # Null where too few windows held enough observations: no evidence is not zero association.
     mean_strength = serializers.FloatField(allow_null=True)
     stability = serializers.FloatField(allow_null=True)
@@ -371,6 +377,8 @@ class DynamicGraphEdgeSerializer(serializers.Serializer):
     target = serializers.CharField()
     strength = serializers.FloatField(allow_null=True)
     best_lag = serializers.IntegerField(required=False, allow_null=True)
+    pairs = serializers.IntegerField(required=False, default=0)
+    direction = serializers.IntegerField(required=False, allow_null=True)
     status = serializers.CharField()
 
 
@@ -384,6 +392,7 @@ class DynamicGraphWindowSerializer(serializers.Serializer):
 class TimeSeriesAnalysisResponseSerializer(serializers.Serializer):
     mode = serializers.CharField()
     time_column = serializers.CharField()
+    time_kind = serializers.CharField(required=False)
     entity_column = serializers.CharField(required=False, allow_blank=True)
     window_count = serializers.IntegerField()
     requested_window_count = serializers.IntegerField(required=False)

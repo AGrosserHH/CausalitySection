@@ -35,4 +35,34 @@ describe("Time-series panel", () => {
     const text = mount(TimeSeriesPanel, { props: { result } }).text()
     expect(text).toContain("C -> B | 0.0000 | lag 1")
   })
+
+  const edge = { source: "A", target: "B", mean_strength: 1, stability: 1, window_strengths: [1, 1, 1, 1], valid_windows: 4 }
+  const show = (edges, windows = []) => mount(TimeSeriesPanel, {
+    props: { result: { diagnostics: [], edge_stability: edges, dynamic_graphs: windows } },
+  }).text()
+
+  it("names the lag most windows chose and in how many", () => {
+    const text = show([{ ...edge, best_lag: 1, best_lag_tied: [], lag_counts: { 1: 3, 2: 1 }, status: "supported" }])
+    expect(text).toContain("A -> B | supported | lag 1 (3 of 4 windows) | strength 1.0000")
+  })
+
+  it("shows lags chosen equally often as a tie, not as a lag in between", () => {
+    // Lag 1 in one window and lag 3 in the other used to be reported as lag 2, with the status supported.
+    const text = show([{ ...edge, best_lag: null, best_lag_tied: [1, 3], lag_counts: { 1: 1, 3: 1 }, valid_windows: 2, status: "direction_unstable" }])
+    expect(text).toContain("A -> B | direction changes between windows | lag 1 or 3 (tie) | strength 1.0000")
+    expect(text).not.toContain("lag 2")
+  })
+
+  it("shows the sign and the observed pairs of each window", () => {
+    const text = show([], [{ label: "Window 1", start: "2000", end: "2005", edges: [
+      { source: "A", target: "B", strength: 1, best_lag: 1, pairs: 19, direction: 1, status: "supported" },
+      { source: "C", target: "B", strength: 0.5, best_lag: 3, pairs: 21, direction: -1, status: "supported" },
+      { source: "D", target: "B", strength: null, best_lag: null, pairs: 0, direction: null, status: "insufficient_evidence" },
+    ] }])
+    expect(text).toContain("2000 to 2005")
+    expect(text).toContain("A -> B | +1.0000 | lag 1 | 19 observed pairs")
+    expect(text).toContain("C -> B | −0.5000 | lag 3 | 21 observed pairs")
+    expect(text).toContain("D -> B | not enough observations | lag n/a")
+    expect(text).not.toContain("0 observed pairs")
+  })
 })

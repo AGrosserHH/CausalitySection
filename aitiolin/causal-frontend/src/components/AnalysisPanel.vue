@@ -127,6 +127,7 @@
       <div class="fields"><label>First run <select v-model="compareIds[0]"><option value="">Select</option><option v-for="r in runs" :key="r.id" :value="r.id">{{ r.name }} · {{ r.created_at }}</option></select></label><label>Second run <select v-model="compareIds[1]"><option value="">Select</option><option v-for="r in runs" :key="r.id" :value="r.id">{{ r.name }} · {{ r.created_at }}</option></select></label></div>
       <button type="button" :disabled="busy || !compareIds[0] || !compareIds[1]" @click="compareRuns">Compare recorded specifications</button>
       <p v-if="comparison?.disagreement" role="alert"><strong>The two runs disagree.</strong> {{ comparison.disagreement }}</p>
+      <p v-else-if="comparison?.within_uncertainty" role="note">{{ comparison.within_uncertainty }}</p>
       <pre v-if="comparison">{{ JSON.stringify(comparison, null, 2) }}</pre>
       <label>Restore a comparison JSON/ZIP bundle using this graph's raw data <input type="file" accept=".json,.zip" :disabled="busy" @change="selectBundle" /></label>
       <p>Load the matching raw CSV first. Preview validates the graph and cleaning replay, then confirmation creates a new graph. Existing analyses are never overwritten. Bundles without a reviewed comparison are not imported.</p>
@@ -205,7 +206,15 @@ async function runChecks(){
 }
 async function loadSynthetic(id){working.value=true;error.value='';try{emit('sample-loaded',(await client.post(`/api/analysis/examples/${id}/load/`,{})).data);message.value='Synthetic data loaded. Review current data and graph before estimating.'}catch(e){fail(e)}finally{working.value=false}}
 async function refreshHistory(){try{runs.value=(await client.get('/api/analysis/history/',{params:{graph_id:props.graphId}})).data.runs}catch(e){fail(e)}}
-async function compareRuns(){working.value=true;error.value='';try{comparison.value=(await client.post('/api/analysis/compare/',{run_ids:compareIds.value})).data}catch(e){fail(e)}finally{working.value=false}}
+// A comparison belongs to the two runs it was requested for. Choosing other runs removes it, a failed
+// request leaves none on screen, and an answer that arrives after the selection changed is dropped.
+watch(()=>[...compareIds.value],()=>{comparison.value=null;error.value=''})
+async function compareRuns(){
+ const ids=[...compareIds.value],current=()=>ids.every((id,i)=>id===compareIds.value[i])
+ working.value=true;error.value='';comparison.value=null
+ try{const data=(await client.post('/api/analysis/compare/',{run_ids:ids})).data;if(current())comparison.value={...data,run_ids:ids}}
+ catch(e){if(current())fail(e)}finally{working.value=false}
+}
 function selectBundle(event){bundleFile.value=event.target.files?.[0]||null;importPreview.value=null;importConfirmed.value=false}
 function importForm(){const data=new FormData();data.append('graph_id',props.graphId);data.append('bundle',bundleFile.value);return data}
 async function previewImport(){working.value=true;error.value='';importConfirmed.value=false;try{importPreview.value=(await client.post('/api/analysis/bundles/preview/',importForm())).data}catch(e){importPreview.value=null;fail(e)}finally{working.value=false}}

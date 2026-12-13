@@ -65,6 +65,23 @@ class AnalysisApiTests(TestCase):
         result=self.client.post('/api/analysis/compare/',{'run_ids':[a.json()['run_id'],b.json()['run_id']]},format='json').json()
         self.assertTrue(result['comparable_scale_and_sample']);self.assertGreater(result['relative_difference'],.25)
         self.assertIn('differ by',result['disagreement']);self.assertIn('overlap',result['disagreement'])
+    def test_comparison_near_zero_needs_more_than_a_share_to_disagree(self):
+        a=self.run_comparison();b=self.run_comparison({**self.configuration(),'name':'Campaign B','method':'linear_regression'})
+        self.assertEqual(a.status_code,200,a.content);self.assertEqual(b.status_code,200,b.content);ids=[a.json()['run_id'],b.json()['run_id']]
+        def compared(effects,error):
+            # Rewrite the two recorded results: the rule is under test here, not the estimators.
+            for run_id,effect in zip(ids,effects):
+                record=RunRecord.objects.get(pk=run_id);record.payload['result']['estimated_effect']=effect
+                record.payload['result']['confidence_interval']={'status':'available','standard_error':error} if error else {'status':'unavailable'}
+                record.save()
+            r=self.client.post('/api/analysis/compare/',{'run_ids':ids},format='json');self.assertEqual(r.status_code,200,r.content);return r.json()
+        # 0.000001 against 0.000002 is 50% apart, and nothing at all against a standard error of 0.01.
+        result=compared([.000001,.000002],.01);self.assertAlmostEqual(result['relative_difference'],.5)
+        self.assertEqual(result['disagreement'],'');self.assertIn('smaller than one standard error',result['within_uncertainty']);self.assertEqual(result['standard_error'],.01)
+        # The same share with a difference of ten standard errors is a disagreement.
+        result=compared([.1,.2],.01);self.assertIn('differ by',result['disagreement']);self.assertEqual(result['within_uncertainty'],'')
+        # No recorded standard error (matching, or the interval switched off): the share alone decides, as before.
+        result=compared([.000001,.000002],None);self.assertIn('differ by',result['disagreement']);self.assertIsNone(result['standard_error'])
     def checks_for(self,run_id,client=None):
         return (client or self.client).post('/api/analysis/checks/',{'run_id':run_id},format='json')
     def test_checks_refer_to_the_recorded_comparison(self):

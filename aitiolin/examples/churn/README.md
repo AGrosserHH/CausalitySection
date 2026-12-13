@@ -27,8 +27,11 @@ discriminating a robust effect from a specification artefact.
   (from a weakly supported draft-2 edge into `Contract`)
 - **Adjusted effect:** one contract tier ~= **-14.5 percentage points churn
   probability** (t = -19.9)
-- Naive (unadjusted) estimate: -22.7pp - **overstates the true effect by ~56%**
-  because loyal customers both pick longer contracts and churn less anyway
+- Naive (unadjusted) estimate: -22.7pp - **about 56% larger than the adjusted
+  estimate under the proposed graph**, consistent with loyal customers both
+  picking longer contracts and churning less anyway. The true effect is
+  unknown: this is observational data, and the adjusted estimate is only as
+  good as the graph it relies on
 - Worst-case confounder-stressed model still leaves **-4.8pp**; all four
   refutation tests pass
 - **Robustness value 0.21** (Cinelli-Hazlett bias bound): an unobserved confounder
@@ -59,7 +62,9 @@ discriminating a robust effect from a specification artefact.
    `Contract <- tenure -> Churn` is detected and the minimal adjustment set is
    `{gender, tenure}` (badge: trust).
 7. Select `Contract` as treatment, `Churn` as outcome -> **4. Run estimation**
-   (linear regression; the 3-level treatment rules out propensity methods).
+   (linear regression; with the three contract levels coded 0/1/2, Run
+   Inference rules out propensity methods. The Reviewed comparison below
+   compares two selected levels and offers every estimator).
 8. **Robustness Dashboard**: all four refuters should pass with tiny deltas
    (passing means "not a pipeline artefact, stable to sampling" - it cannot rule
    out unmeasured confounding). DoWhy's partial-R2 routine is unavailable for
@@ -67,6 +72,32 @@ discriminating a robust effect from a specification artefact.
    bound covers the same question and gives the robustness value above.
 9. **5. Compare competing models**: naive vs adjusted vs confounder-stressed
    brackets the effect (-0.23 / -0.15 / -0.05, all the same sign).
+
+## Reviewed comparison: two-year against month-to-month contracts
+
+The **Reviewed comparison** panel compares two selected contract levels
+instead of a 0/1/2 code, so its numbers answer a different question from the
+headline above. Settings: treatment value `Two year`, control
+`Month-to-month`, event `Churn = Yes`, target population ATE, adjustment for
+`gender` and `tenure` (the suggested set), seed 42. It uses 5,570 customers
+(1,695 two-year, 3,875 month-to-month).
+
+| Estimator, same rows | Estimate (percentage points) |
+|---|---|
+| Linear outcome regression (95% interval -28.6 to -23.1) | -25.9 |
+| Logistic outcome regression (standardized risk difference) | -32.1 |
+| Propensity-score weighting | -37.6 |
+| Propensity-score matching | -35.0 |
+| Unadjusted difference, for scale | -39.9 |
+
+**Run checks for this comparison** flags the estimators: they lie 31% of the
+largest estimate apart, so the choice of method moves the answer and the
+range, not one number, should be reported. The other checks pass: none of 100
+shuffled treatments came as far from zero, a noise variable moved the
+estimate by at most 0.4%, and all 20 random 80% subsets kept the direction.
+An unobserved confounder would have to explain 18.2% of the remaining
+variation in both contract and churn to bring the linear estimate to zero.
+None of this shows that the graph is right; the true effect stays unknown.
 
 ## Caveats (detailed in the report)
 
@@ -76,11 +107,13 @@ discriminating a robust effect from a specification artefact.
   clean confounder; the estimate is conservative rather than inflated.
 - `Contract` is coded ordinally (0/1/2), assuming equal tier steps - but the raw
   churn drop is 31 points from month-to-month to one-year and 9 from one-year to
-  two-year. Binary contrasts per tier would be more honest. (The 0/1/2 order is
+  two-year. Binary contrasts per tier would be more honest; the Reviewed
+  comparison below makes one. (The 0/1/2 order is
   also an alphabetical accident of the app's category encoding.)
 - Binary outcome estimated by a linear probability model: fitted churn
-  probabilities are negative for ~16% of customers; the app offers no logistic
-  estimator yet.
+  probabilities are negative for ~16% of customers. Run Inference has no
+  logistic estimator; the Reviewed comparison offers logistic outcome
+  regression (a standardized risk difference), see below.
 - "Churned" includes customers who simply could not leave mid-contract, so the
   effect mixes lock-in with retention the company actually earns.
 - Cross-sectional prevalent-cohort snapshot (customers who churned before the

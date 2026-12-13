@@ -338,3 +338,96 @@ class UnobservedConfounderTests(unittest.TestCase):
             # Still the plain linear regression on the same rows.
             self.assertAlmostEqual(other['estimated_effect'], self.sensitivity['estimated_effect'], places=9)
             self.assertAlmostEqual(other['robustness_value'], self.sensitivity['robustness_value'], places=9)
+
+
+class RobustnessValueNumericsTests(unittest.TestCase):
+    """(sqrt(f^4 + 4 f^2) - f^2) / 2 loses everything to rounding once f^2 is large."""
+
+    def test_it_equals_the_textbook_form_where_that_form_works(self):
+        for f_squared in (1e-6, 1e-3, .3, 1.0, 50.0, 1e3):
+            textbook = .5 * (np.sqrt(f_squared ** 2 + 4 * f_squared) - f_squared)
+            self.assertAlmostEqual(checks._robustness_value(f_squared), textbook, places=9)
+
+    def test_a_very_large_f_squared_gives_one_and_not_zero(self):
+        self.assertEqual(.5 * (np.sqrt(1e17 ** 2 + 4 * 1e17) - 1e17), 0.0)  # what the textbook form returns
+        for f_squared in (1e16, 1e17, 1e30, float('inf')):
+            self.assertAlmostEqual(checks._robustness_value(f_squared), 1.0, places=6)
+        self.assertEqual(checks._robustness_value(0.0), 0.0)
+
+    def test_an_almost_exact_fit_reports_a_high_robustness_value_and_says_so(self):
+        frame = data()
+        frame['Y'] = 2 * frame['T'] + 3 * frame.X + 1e-9 * np.random.default_rng(5).normal(size=len(frame))
+        s = by_id(run_checks(frame, DAG, spec()))['unobserved_confounding']
+        self.assertGreater(s['t_value'], 1e9)
+        self.assertGreater(s['robustness_value'], .999)  # was 0.0
+        self.assertTrue(s['near_exact_fit'])
+        self.assertIn('almost exactly', s['detail'])
+
+    def test_ordinary_data_are_not_called_an_exact_fit(self):
+        s = by_id(run_checks(data(), DAG, spec()))['unobserved_confounding']
+        self.assertFalse(s['near_exact_fit'])
+        self.assertNotIn('almost exactly', s['detail'])
+
+
+class NearZeroTests(unittest.TestCase):
+    """A share of the estimate says little when the estimate is close to zero."""
+
+    @staticmethod
+    def no_effect():
+        r = np.random.default_rng(2)
+        n = 4000
+        x = r.normal(size=n)
+        return pd.DataFrame({'X': x, 'T': r.binomial(1, .5, size=n), 'Y': 3 * x + r.normal(size=n)})
+
+    def test_estimators_far_apart_as_a_share_but_within_one_standard_error_are_not_flagged(self):
+        agreement = by_id(run_checks(self.no_effect(), DAG, spec()))['estimator_agreement']
+        self.assertGreater(agreement['relative_spread'], AGREEMENT_LIMIT)
+        self.assertLess(agreement['spread'], agreement['margin'])
+        self.assertTrue(agreement['within_margin'])
+        self.assertEqual(agreement['status'], 'no_flagged_problem')
+        self.assertIn('smaller than one standard error', agreement['summary'])
+        self.assertIn('differ by', agreement['summary'])  # the share is still stated
+
+    def test_without_a_standard_error_the_share_alone_decides(self):
+        frame, s = self.no_effect(), validate_spec(spec())
+        agreement = checks.estimator_agreement(prepare(frame, s), analyze(frame, DAG, spec())['estimated_effect'])
+        self.assertEqual(agreement['status'], 'warning')
+        self.assertIsNone(agreement['margin'])
+        self.assertFalse(agreement['within_margin'])
+
+    def test_a_spread_beyond_one_standard_error_is_still_flagged_and_says_so(self):
+        frame = data()
+        frame['Y'] = (.5 + 3 * frame.X) * frame['T'] + frame.X + np.random.default_rng(5).normal(size=len(frame))
+        agreement = by_id(run_checks(frame, DAG, spec()))['estimator_agreement']
+        self.assertEqual(agreement['status'], 'warning')
+        self.assertFalse(agreement['within_margin'])
+        self.assertGreater(agreement['spread'], agreement['margin'])
+        self.assertIn('larger than one standard error', agreement['summary'])
+
+    def test_noise_that_moves_a_near_zero_estimate_by_less_than_its_standard_error_is_not_flagged(self):
+        noise = by_id(run_checks(data(effect=0.0), DAG, spec()))['random_covariate']
+        self.assertGreater(noise['relative_change'], AGREEMENT_LIMIT)
+        self.assertLess(noise['largest_change'], noise['margin'])
+        self.assertTrue(noise['within_margin'])
+        self.assertEqual(noise['status'], 'no_flagged_problem')
+        self.assertIn('smaller than one standard error', noise['summary'])
+
+    def test_noise_that_moves_the_estimate_by_more_than_its_standard_error_is_still_flagged(self):
+        noise = by_id(run_checks(data(effect=0.0), DAG, spec(method='propensity_score_matching')))['random_covariate']
+        self.assertEqual(noise['status'], 'warning')
+        self.assertFalse(noise['within_margin'])
+        self.assertIn('larger than one standard error', noise['summary'])
+
+    def test_the_standard_error_is_the_recorded_one_where_the_comparison_has_one(self):
+        frame = data()
+        recorded = analyze(frame, DAG, spec())
+        agreement = by_id(run_checks(frame, DAG, spec(), recorded=recorded))['estimator_agreement']
+        self.assertEqual(agreement['margin_source'], 'recorded_interval')
+        self.assertAlmostEqual(agreement['margin'], recorded['confidence_interval']['standard_error'])
+        # Matching records no interval: the linear regression on the same rows stands in.
+        matching = spec(method='propensity_score_matching')
+        recorded = analyze(frame, DAG, matching)
+        self.assertNotEqual(recorded['confidence_interval']['status'], 'available')
+        agreement = by_id(run_checks(frame, DAG, matching, recorded=recorded))['estimator_agreement']
+        self.assertEqual(agreement['margin_source'], 'linear_regression')
+        self.assertGreater(agreement['margin'], 0)

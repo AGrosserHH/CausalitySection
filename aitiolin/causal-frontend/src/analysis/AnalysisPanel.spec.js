@@ -80,4 +80,43 @@ describe('Reviewed comparison panel',()=>{
   const w=await recordedPanel({...recorded,analysis_kind:'descriptive'})
   expect(checksButton(w)).toBeUndefined();expect(w.find('.checks').text()).toContain('makes no causal claim')
  })
+ // Comparing two recorded runs
+ const named=['A','B','C','D'].map(id=>({id,name:`Run ${id}`,created_at:'2026-12-13'}))
+ const disagreeing={comparable_scale_and_sample:true,effects:[-.26,-.38],difference:-.12,relative_difference:.32,disagreement:'These two specifications differ by 32% of the larger estimate.'}
+ async function comparePanel(){
+  mocks.get.mockImplementation(url=>Promise.resolve({data:url.includes('schema')?schema:{runs:named}}))
+  const w=app();await button(w,'Refresh named runs').trigger('click');await flushPromises();return w
+ }
+ const runSelect=(w,label)=>w.findAll('label').find(l=>l.text().startsWith(label)).find('select')
+ const choose=async(w,first,second)=>{await runSelect(w,'First run').setValue(first);await runSelect(w,'Second run').setValue(second)}
+ const compareButton=w=>button(w,'Compare recorded specifications')
+ it('a comparison of two runs disappears when other runs are selected',async()=>{
+  // The warning about runs A and B used to stay on screen under the selection C and D.
+  const w=await comparePanel();await choose(w,'A','B');mocks.post.mockResolvedValueOnce({data:disagreeing})
+  await compareButton(w).trigger('click');await flushPromises()
+  expect(mocks.post.mock.calls.at(-1)).toEqual(['/api/analysis/compare/',{run_ids:['A','B']}])
+  expect(w.text()).toContain('The two runs disagree.');expect(w.find('pre').text()).toContain('"run_ids"')
+  await runSelect(w,'First run').setValue('C')
+  expect(w.text()).not.toContain('The two runs disagree.');expect(w.find('pre').exists()).toBe(false)
+ })
+ it('a failed comparison leaves no earlier result on screen',async()=>{
+  const w=await comparePanel();await choose(w,'A','B');mocks.post.mockResolvedValueOnce({data:disagreeing})
+  await compareButton(w).trigger('click');await flushPromises();expect(w.text()).toContain('The two runs disagree.')
+  mocks.post.mockRejectedValueOnce({response:{data:{error:'Run not found in this session.'}}})
+  await compareButton(w).trigger('click');await flushPromises()
+  expect(w.text()).toContain('Run not found in this session.');expect(w.text()).not.toContain('The two runs disagree.');expect(w.find('pre').exists()).toBe(false)
+ })
+ it('an answer that arrives after the selection changed is dropped',async()=>{
+  const w=await comparePanel();await choose(w,'A','B');let answer
+  mocks.post.mockReturnValueOnce(new Promise(resolve=>{answer=resolve}))
+  await compareButton(w).trigger('click');await choose(w,'C','D')
+  answer({data:disagreeing});await flushPromises()
+  expect(w.text()).not.toContain('The two runs disagree.');expect(w.find('pre').exists()).toBe(false)
+ })
+ it('a difference within the uncertainty of the runs is a note, not a warning',async()=>{
+  const w=await comparePanel();await choose(w,'A','B')
+  mocks.post.mockResolvedValueOnce({data:{...disagreeing,disagreement:'',within_uncertainty:'The two estimates differ by 50% of the larger one, but the difference is smaller than one standard error of the estimate.'}})
+  await compareButton(w).trigger('click');await flushPromises()
+  expect(w.find('[role=note]').text()).toContain('smaller than one standard error');expect(w.text()).not.toContain('The two runs disagree.')
+ })
 })

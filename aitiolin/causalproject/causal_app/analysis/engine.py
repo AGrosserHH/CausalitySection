@@ -18,6 +18,8 @@ from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 
+from .causation import applies as causation_applies, probabilities_of_causation
+
 METHODS = {
     'linear_regression': 'Linear outcome regression (standardized contrast)',
     'logistic_regression': 'Logistic outcome regression (standardized risk difference)',
@@ -66,7 +68,8 @@ def validate_spec(supplied):
     s = dict(supplied)
     allowed = {'treatment','outcome','treatment_kind','outcome_kind','control_value','treatment_value',
                'event_value','estimand','method','covariates','interactions','missing','confidence',
-               'uncertainty','bootstrap_reps','seed','units','name','reviewed','independent_units'}
+               'uncertainty','bootstrap_reps','seed','units','name','reviewed','independent_units',
+               'monotonic_effect'}
     if set(s)-allowed:
         raise AnalysisError('Unknown specification fields: '+', '.join(sorted(set(s)-allowed)))
     defaults = {'treatment_kind':'categorical','outcome_kind':'continuous','estimand':'ATE',
@@ -141,6 +144,14 @@ def validate_spec(supplied):
         if not np.isfinite([a,b]).all() or a == b:
             raise AnalysisError('Continuous doses must be finite and different.')
         s.update(control_value=a,treatment_value=b)
+    # An assumption is recorded only when it is made: specifications without it keep their form.
+    assumed=s.pop('monotonic_effect',False)
+    if type(assumed) is not bool:raise AnalysisError('monotonic_effect must be true or false.')
+    if assumed:
+        if not causation_applies(s):
+            raise AnalysisError('The assumption that the treatment never prevents the event needs two treatment values, a binary '
+                                'outcome and an adjusted comparison.','unsupported_configuration')
+        s['monotonic_effect']=True
     return s
 
 def identify(dag, treatment, outcome, adjustment):
@@ -444,6 +455,40 @@ def point_estimate(d):
     return float(np.average(d.y, weights=w1) - np.average(d.y, weights=w0))
 
 
+def counterfactual_shares(d):
+    """Share with the event the treated would have had untreated, and the controls if treated.
+
+    The same models as the estimate, fitted once for both: the observed share of the treated minus
+    the first is the ATT of this method, the second minus the observed share of the controls its
+    ATC. test_causation.py holds both equal to analyze().
+    """
+    s = d.spec
+    treated = d.t == 1
+    if s['method'] in {'linear_regression', 'logistic_regression'}:
+        x = design(d, d.t)
+        x0, x1 = design(d, np.zeros(len(x))), design(d, np.ones(len(x)))
+        if np.linalg.matrix_rank(x) < x.shape[1]:
+            raise AnalysisError('Rank-deficient design.', 'singular_design')
+        if s['method'] == 'linear_regression':
+            params = np.linalg.lstsq(x, d.y, rcond=None)[0]
+            return (x0 @ params)[treated].mean(), (x1 @ params)[~treated].mean()
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', sm.tools.sm_exceptions.PerfectSeparationWarning)
+            warnings.simplefilter('error', RuntimeWarning)
+            try:
+                fit = sm.GLM(d.y, x, family=sm.families.Binomial()).fit(maxiter=200)
+            except (RuntimeWarning, sm.tools.sm_exceptions.PerfectSeparationWarning,
+                    sm.tools.sm_exceptions.PerfectSeparationError) as exc:
+                raise AnalysisError('Outcome regression failed or separated.', 'estimation_failed') from exc
+        if not fit.converged:
+            raise AnalysisError('Logistic outcome model did not converge.', 'estimation_failed')
+        return expit(x0 @ fit.params)[treated].mean(), expit(x1 @ fit.params)[~treated].mean()
+    p = propensity(d.t, d.x)
+    contrast = weights if s['method'] == 'propensity_score_weighting' else matches
+    untreated_twins, treated_twins = contrast(d.t, p, 'ATT')[1], contrast(d.t, p, 'ATC')[0]
+    return np.average(d.y, weights=untreated_twins), np.average(d.y, weights=treated_twins)
+
+
 def analyze(frame,dag,supplied):
     s=validate_spec(supplied)
     if not {s['treatment'],s['outcome']}.issubset({n['name'] for n in dag.get('nodes',[])}):raise AnalysisError('Draw both comparison variables on the saved graph.','invalid_graph')
@@ -486,4 +531,5 @@ def analyze(frame,dag,supplied):
             'percentage_points':effect*100 if s['outcome_kind']=='binary' else None,
             'units':'probability (0–1)' if s['outcome_kind']=='binary' else s['units'],
             'target_population':s['estimand'],'identification':identification,'analysis_rows_sha256':d.rows_sha256,
+            'probabilities_of_causation':probabilities_of_causation(d,counterfactual_shares,key),
             'sample':d.sample,'encoding':d.encoding,'diagnostics':diag,'method_details':extra,'warnings':alerts}

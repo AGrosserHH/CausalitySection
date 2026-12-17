@@ -33,8 +33,9 @@
           <label>Missing values <select v-model="form.missing"><option value="error">Stop for review</option><option value="complete_case">Explicitly exclude incomplete observations</option></select></label>
           <label>Uncertainty <select v-model="form.uncertainty"><option value="auto">Calculate where supported</option><option value="none">Do not calculate</option></select></label>
           <label>Confidence level <select v-model.number="form.confidence"><option :value="0.9">90%</option><option :value="0.95">95%</option><option :value="0.99">99%</option></select></label>
-          <label v-if="form.method === 'propensity_score_weighting'">Full-refit bootstrap repetitions <input v-model.number="form.bootstrap_reps" type="number" min="50" max="500" step="1" /></label>
+          <label v-if="form.method === 'propensity_score_weighting' || (causationApplies(form) && form.method !== 'propensity_score_matching')">Full-refit bootstrap repetitions <input v-model.number="form.bootstrap_reps" type="number" min="50" max="500" step="1" /></label>
         </div>
+        <label v-if="causationApplies(form)"><input v-model="form.monotonic_effect" type="checkbox" /> For PN, PS and PNS: assume that the treatment never prevents the event for anyone. This gives single values instead of ranges. The data cannot confirm it, so leave it off unless you have a reason.</label>
         <p>Uses the workspace analysis seed. Other categorical treatment levels are excluded and reported. Continuous treatment supports ATE between two fixed doses only.</p>
       </fieldset>
       <fieldset :disabled="busy">
@@ -70,6 +71,7 @@
       <p v-else>Uncertainty unavailable: {{ result.confidence_interval.reason }}</p>
       <p>Intervals do not account for graph uncertainty or unmeasured confounding.</p>
       <ul><li v-for="warning in result.warnings" :key="warning">{{ warning }}</li></ul>
+      <CausationProbabilities :data="result.probabilities_of_causation" />
       <details open><summary>Group comparability and overlap</summary>
         <p>{{ result.diagnostics.note }}</p>
         <p v-if="result.diagnostics.outside_common_range_fraction !== undefined">Outside common propensity range: {{ numberText(100 * result.diagnostics.outside_common_range_fraction) }}%.</p>
@@ -98,10 +100,10 @@
             <p>{{ check.summary }}</p>
             <div v-if="check.estimates" class="table-wrap">
               <table>
-                <caption>Estimates on the rows of this comparison</caption>
-                <thead><tr><th scope="col">Estimator</th><th scope="col">Estimate</th><th scope="col">Note</th></tr></thead>
+                <caption>Estimates on the rows of this comparison.<template v-if="hasRanges(check)"> PN, PS and PNS are ranges; they are for comparison and not part of the verdict.</template></caption>
+                <thead><tr><th scope="col">Estimator</th><th scope="col">Estimate</th><template v-if="hasRanges(check)"><th v-for="id in CAUSATION" :key="id" scope="col">{{ id }}</th></template><th scope="col">Note</th></tr></thead>
                 <tbody>
-                  <tr v-for="row in check.estimates" :key="row.method"><th scope="row">{{ row.label }}</th><td class="figure">{{ estimateText(row, binaryChecks) }}</td><td>{{ estimateNote(row) }}</td></tr>
+                  <tr v-for="row in check.estimates" :key="row.method"><th scope="row">{{ row.label }}</th><td class="figure">{{ estimateText(row, binaryChecks) }}</td><template v-if="hasRanges(check)"><td v-for="id in CAUSATION" :key="id" class="figure">{{ row.probabilities_of_causation ? percentRange(row.probabilities_of_causation[id]) : '–' }}</td></template><td>{{ estimateNote(row) }}</td></tr>
                 </tbody>
               </table>
             </div>
@@ -139,7 +141,8 @@
 <script setup>
 import { computed, reactive, ref, watch } from 'vue'
 import client, { workspaceState } from '../workspace/client.js'
-import { availableMethods, numberText, requestSpec, histogramRows, REGRESSION_METHODS, checkStatusText, effectText, estimateText, estimateNote } from '../analysis/contracts.mjs'
+import CausationProbabilities from './CausationProbabilities.vue'
+import { availableMethods, causationApplies, percentRange, numberText, requestSpec, histogramRows, REGRESSION_METHODS, checkStatusText, effectText, estimateText, estimateNote } from '../analysis/contracts.mjs'
 const props=defineProps({graphId:{type:[Number,String],default:null},variables:{type:Array,default:()=>[]},treatmentId:{type:[Number,String],default:''},outcomeId:{type:[Number,String],default:''},graphRevision:{type:Number,default:0},dataRevision:{type:String,default:''},prepareGraph:{type:Function,default:null}})
 const emit=defineEmits(['sample-loaded'])
 const schema=ref(null),reviewed=ref(false),independent=ref(false),result=ref(null),stale=ref(false),error=ref(''),message=ref(''),working=ref(false)
@@ -149,7 +152,10 @@ const shownChecks=computed(()=>checks.value&&result.value&&checks.value.comparis
 const binaryChecks=computed(()=>shownChecks.value?.specification.outcome_kind==='binary')
 watch(result,()=>{checksError.value=''})
 const runs=ref([]),compareIds=ref(['','']),comparison=ref(null),bundleFile=ref(null),importPreview=ref(null),importConfirmed=ref(false),pendingRestore=ref(null),configuredRoles=ref('')
-const form=reactive({name:'Reviewed comparison',treatment_kind:'categorical',outcome_kind:'continuous',control_value:'',treatment_value:'',event_value:'',estimand:'ATE',method:'linear_regression',units:'outcome units',covariates:[],missing:'error',uncertainty:'auto',confidence:.95,bootstrap_reps:200})
+const form=reactive({name:'Reviewed comparison',treatment_kind:'categorical',outcome_kind:'continuous',control_value:'',treatment_value:'',event_value:'',estimand:'ATE',method:'linear_regression',units:'outcome units',covariates:[],missing:'error',uncertainty:'auto',confidence:.95,bootstrap_reps:200,monotonic_effect:false})
+// Ranges of PN, PS and PNS under every estimator, where the comparison has them.
+const CAUSATION=['PN','PS','PNS']
+function hasRanges(check){return check.estimates.some(row=>row.probabilities_of_causation)}
 const treatmentName=computed(()=>props.variables.find(v=>String(v.id)===String(props.treatmentId))?.name||'')
 const outcomeName=computed(()=>props.variables.find(v=>String(v.id)===String(props.outcomeId))?.name||'')
 const treatmentColumn=computed(()=>schema.value?.columns.find(c=>c.name===treatmentName.value))
@@ -179,9 +185,9 @@ async function refreshSchema(){
   const previous=new Map(form.covariates.map(c=>[c.name,{...c}]))
   schema.value=(await client.get('/api/analysis/schema/',{params:{graph_id:props.graphId,treatment:treatmentName.value}})).data
   form.covariates=schema.value.columns.filter(c=>![treatmentName.value,outcomeName.value].includes(c.name)).map(c=>({name:c.name,kind:c.suggested_kind,reference:c.levels[0]??'',enabled:schema.value.suggested_adjustment.includes(c.name),interaction:false,...(preserve?previous.get(c.name):{}),levels:c.levels}))
-  if(!preserve){const levels=treatmentColumn.value?.levels||[];form.treatment_kind=levels.length?'categorical':'continuous';form.control_value=levels[0]??treatmentColumn.value?.min??'';form.treatment_value=levels[1]??treatmentColumn.value?.max??'';form.outcome_kind=outcomeColumn.value?.unique_count===2?'binary':'continuous';form.event_value='';form.estimand='ATE';form.method='linear_regression'}
+  if(!preserve){const levels=treatmentColumn.value?.levels||[];form.treatment_kind=levels.length?'categorical':'continuous';form.control_value=levels[0]??treatmentColumn.value?.min??'';form.treatment_value=levels[1]??treatmentColumn.value?.max??'';form.outcome_kind=outcomeColumn.value?.unique_count===2?'binary':'continuous';form.event_value='';form.estimand='ATE';form.method='linear_regression';form.monotonic_effect=false}
   configuredRoles.value=roles
-  if(pendingRestore.value){const imported=pendingRestore.value;for(const k of Object.keys(form))if(k!=='covariates'&&k in imported)form[k]=imported[k];form.covariates=form.covariates.map(c=>{const old=imported.covariates.find(v=>v.name===c.name);return {...c,...old,enabled:Boolean(old),interaction:imported.interactions.includes(c.name)}});pendingRestore.value=null}
+  if(pendingRestore.value){const imported=pendingRestore.value;for(const k of Object.keys(form))if(k!=='covariates'&&k in imported)form[k]=imported[k];form.monotonic_effect=Boolean(imported.monotonic_effect);form.covariates=form.covariates.map(c=>{const old=imported.covariates.find(v=>v.name===c.name);return {...c,...old,enabled:Boolean(old),interaction:imported.interactions.includes(c.name)}});pendingRestore.value=null}
   message.value='Review all settings. Select the binary outcome event explicitly, then confirm.'
  }catch(e){fail(e)}finally{working.value=false}
 }

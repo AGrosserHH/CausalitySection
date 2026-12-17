@@ -2,6 +2,13 @@ export const METHODS=[['linear_regression','Linear outcome regression'],['logist
 export function availableMethods(treatmentKind,outcomeKind){return METHODS.filter(([m])=>!(m==='logistic_regression'&&outcomeKind!=='binary')&&!(treatmentKind==='continuous'&&!['linear_regression','logistic_regression'].includes(m)))}
 export function numberText(v){return v===null||v===undefined||v===''||!Number.isFinite(Number(v))?'Not available':Number(v).toFixed(4)}
 export const REGRESSION_METHODS=['linear_regression','logistic_regression']
+// PN, PS and PNS need two treatment values, a yes/no event and a comparison that claims an effect.
+export function causationApplies(form){return form.treatment_kind==='categorical'&&form.outcome_kind==='binary'&&form.method!=='descriptive_difference'}
+export function percentRange(limits){
+ if(!limits||!limits.every(v=>typeof v==='number'&&Number.isFinite(v)))return 'Not available'
+ const [low,high]=limits.map(v=>`${(100*v).toFixed(1)}%`)
+ return low===high?low:`${low} to ${high}`
+}
 // Settings that do not fit the chosen estimator are left out here even if the form still holds them:
 // treatment interactions need an outcome regression, a descriptive difference takes no adjustment,
 // and ATT/ATC exist only for a two-category treatment. The backend keeps rejecting bad combinations.
@@ -11,7 +18,7 @@ export function requestSpec(form,{treatment,outcome,seed,reviewed,independent}){
  return {name:form.name,treatment,outcome,treatment_kind:form.treatment_kind,outcome_kind:form.outcome_kind,control_value:form.control_value,treatment_value:form.treatment_value,
  ...(form.outcome_kind==='binary'?{event_value:form.event_value}:{}),estimand:descriptive||form.treatment_kind==='continuous'?'ATE':form.estimand,method:form.method,units:form.units,
  covariates:adjusted.map(c=>({name:c.name,kind:c.kind,...(c.kind==='nominal'?{reference:c.reference}:{})})),
- interactions:regression?adjusted.filter(c=>c.interaction).map(c=>c.name):[],missing:form.missing,uncertainty:form.uncertainty,confidence:Number(form.confidence),bootstrap_reps:Number(form.bootstrap_reps),seed:seed===''||seed==null?42:Number(seed),reviewed:Boolean(reviewed),independent_units:Boolean(independent)}
+ interactions:regression?adjusted.filter(c=>c.interaction).map(c=>c.name):[],missing:form.missing,uncertainty:form.uncertainty,confidence:Number(form.confidence),bootstrap_reps:Number(form.bootstrap_reps),seed:seed===''||seed==null?42:Number(seed),...(causationApplies(form)&&form.monotonic_effect?{monotonic_effect:true}:{}),reviewed:Boolean(reviewed),independent_units:Boolean(independent)}
 }
 // Checks of a recorded comparison. A check either found nothing, flagged something, reports a number
 // that only the reader can judge, or could not be assessed.

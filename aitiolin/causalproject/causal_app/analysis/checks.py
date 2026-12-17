@@ -17,7 +17,8 @@ import warnings
 import numpy as np
 import statsmodels.api as sm
 
-from .engine import METHODS, AnalysisError, identify, point_estimate, prepare, target_rows, validate_spec
+from .causation import applies as causation_applies, method_ranges
+from .engine import METHODS, AnalysisError, counterfactual_shares, identify, point_estimate, prepare, target_rows, validate_spec
 
 CHECKS_SCHEMA = 'aitiolin.p1.checks.v1'
 # Adjusted estimates that differ by more than this share of the largest one are flagged, and
@@ -172,6 +173,7 @@ def estimator_agreement(d, baseline, margin=None):
     for method in methods:
         entry = {'method': method, 'label': METHODS[method], 'role': 'alternative', 'status': 'ok',
                  'estimated_effect': None, 'note': ''}
+        variant = d
         if method == spec['method']:
             entry.update(role='recorded', estimated_effect=baseline)
         elif method == 'propensity_score_matching' and not d.x.shape[1]:
@@ -188,6 +190,9 @@ def estimator_agreement(d, baseline, margin=None):
                 entry.update(status='error', note=str(exc))
             except FAILURES:
                 entry.update(status='error', note='This estimator could not be computed on these rows.')
+        if causation_applies(spec) and entry['status'] == 'ok':
+            # PN, PS and PNS lean on the method more than the effect does. Not part of the verdict.
+            entry['probabilities_of_causation'] = method_ranges(variant, counterfactual_shares)
         estimates.append(entry)
 
     # The unadjusted difference on the same rows, for scale only.

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { availableMethods, checkStatusText, effectText, estimateNote, estimateText, requestSpec } from './contracts.mjs'
+import { availableMethods, causationApplies, checkStatusText, effectText, estimateNote, estimateText, percentRange, requestSpec } from './contracts.mjs'
 
 const form=overrides=>({name:'Test',treatment_kind:'categorical',outcome_kind:'binary',control_value:'0',treatment_value:'1',event_value:'1',estimand:'ATT',method:'linear_regression',units:'',missing:'error',uncertainty:'auto',confidence:.95,bootstrap_reps:200,
   covariates:[{name:'X',kind:'numeric',enabled:true,interaction:true},{name:'Region',kind:'nominal',reference:'A',enabled:true,interaction:false},{name:'Off',kind:'numeric',enabled:false,interaction:true}],...overrides})
@@ -23,6 +23,14 @@ describe('reviewed comparison request',()=>{
   it('sends the whole-sample target for a continuous treatment',()=>{
     expect(requestSpec(form({treatment_kind:'continuous'}),context).estimand).toBe('ATE')
   })
+  it('sends the assumption behind single PN, PS and PNS values only when it is made and applies',()=>{
+    expect(requestSpec(form(),context)).not.toHaveProperty('monotonic_effect')
+    expect(requestSpec(form({monotonic_effect:true}),context).monotonic_effect).toBe(true)
+    for(const other of [{outcome_kind:'continuous'},{treatment_kind:'continuous'},{method:'descriptive_difference'}]){
+      expect(causationApplies(form(other))).toBe(false)
+      expect(requestSpec(form({monotonic_effect:true,...other}),context)).not.toHaveProperty('monotonic_effect')
+    }
+  })
   it('offers only the methods that fit the variable types',()=>{
     const names=(t,o)=>availableMethods(t,o).map(([m])=>m)
     expect(names('categorical','continuous')).not.toContain('logistic_regression')
@@ -34,6 +42,11 @@ describe('checks of a recorded comparison',()=>{
   it('words every status and treats an unknown one as not assessed',()=>{
     expect(['no_flagged_problem','warning','information','unavailable','something_new'].map(checkStatusText))
       .toEqual(['no problem flagged','flagged','for your judgement','not assessed','not assessed'])
+  })
+  it('shows a range in percent, and no range where there is none',()=>{
+    expect(percentRange([.6054,1])).toBe('60.5% to 100.0%')
+    expect(percentRange([.25,.25004])).toBe('25.0%')
+    for(const none of [null,undefined,[null,1],[NaN,1]])expect(percentRange(none)).toBe('Not available')
   })
   it('shows a risk difference in percentage points and anything else as a number',()=>{
     expect(effectText(-.2586,true)).toBe('-25.86 percentage points')

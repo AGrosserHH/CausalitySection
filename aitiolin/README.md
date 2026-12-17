@@ -231,6 +231,36 @@ tied for nearest, so the estimate cannot depend on the order of the rows, and it
 no adjustment variable is selected, because then there is nothing to match on. The result lists
 how many matches were ties and how many observations were used as matches.
 
+**Was it the treatment? PN, PS and PNS.** For two treatment values and an outcome with two values
+the result contains `probabilities_of_causation`:
+
+| | Question | Among |
+|---|---|---|
+| PN, probability of necessity | Would the event have stayed away without the treatment? | treated observations with the event |
+| PS, probability of sufficiency | Would the treatment have produced the event? | controls without the event |
+| PNS, necessity and sufficiency | Does the event happen with the treatment and not without it? | all observations |
+
+- *They are ranges.* Nobody is observed both with and without the treatment, so the data do not say
+  whether the events under both are the same people. Example: 40 of 100 treated had the event and an
+  estimated 10 of 100 would have had it anyway. At least 30 of the 40 needed the treatment (PN 75%),
+  and up to all 40 if the treatment also prevented the event for some. These are the bounds of Tian
+  and Pearl (2000).
+- *Single values need an assumption.* If the treatment never prevents the event for anyone, the lower end
+  is the value. Tick the box in the panel, or send `"monotonic_effect": true` in the specification.
+  The data can contradict the assumption, and then no single values are given, but never confirm it.
+- *Where they come from.* The observed share with the event in both groups, and the share each group would
+  have had under the other treatment, estimated by the method of the comparison (its ATT and ATC). They
+  inherit the graph, the adjustment and every problem of overlap, and do not depend on the selected
+  target population. For linear regression, which fits a yes/no outcome poorly, that share can lie
+  outside 0–100%; the three are then unavailable instead of cut off.
+- *How much the method matters.* The checks below list the ranges under every estimator. For churn
+  (month-to-month against a two-year contract) PN starts at 61% with linear regression, 86% with
+  logistic regression, 98% with matching and 99% with weighting.
+- *Intervals* are percentile bootstraps with the model refitted, from the lower to the upper end of the range
+  or around the single value; none for matching or above 10,000 observations.
+- If the treatment lowers the share with the event, the lower ends are 0%. To ask what the treatment
+  prevents, select the other outcome value as the event.
+
 **Checks for a recorded comparison.** `checks/` takes the `run_id` of a recorded comparison and
 nothing else. It repeats that comparison's own calculation on its own rows, so every check uses
 the two treatment values, the coding, the target population and the adjustment variables of the

@@ -1,0 +1,220 @@
+"""Was it the treatment? Probabilities of necessity (PN) and sufficiency (PS), and of both (PNS).
+
+An average effect says how many more events the treatment leads to. It does not say whether the
+observations that have the event with the treatment are the ones that would not have it without:
+nobody is observed under both. The data therefore give a range for each quantity, the bounds of
+Tian and Pearl (2000). They become one number only under the assumption that the treatment never
+prevents the event for anyone (monotonicity), and that number is the lower end of the range.
+
+Everything follows from four shares with the event: the observed one of either group, and the one
+the group would have had under the other treatment, as the comparison's own method estimates it.
+
+No Django, network, files or provider calls.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+
+import numpy as np
+
+REFERENCE = 'Tian and Pearl (2000), Probabilities of causation: bounds and identification'
+# Every bootstrap sample fits the model again; same limits as the weighting bootstrap of the effect.
+BOOTSTRAP_ROW_LIMIT = 10000
+MINIMUM_SUCCESS_SHARE = 0.9
+MINIMUM_SAMPLES = 40
+SMALL_GROUP = 10
+TOLERANCE = 1e-9
+FAILURES = (ValueError, ZeroDivisionError, FloatingPointError, np.linalg.LinAlgError)  # AnalysisError is a ValueError
+
+
+@dataclass
+class Shares:
+    """Shares with the event, between 0 and 1."""
+    treated: float          # observed, treated
+    treated_without: float  # the same observations without the treatment, estimated
+    control: float          # observed, controls
+    control_with: float     # the same observations with the treatment, estimated
+    treated_rows: float     # share of the observations that are treated
+
+
+def applies(spec):
+    """Two treatment values, an event that happens or not, and a comparison that claims an effect."""
+    return (spec['treatment_kind'] == 'categorical' and spec['outcome_kind'] == 'binary'
+            and spec['method'] != 'descriptive_difference')
+
+
+def ranges(shares):
+    """Lowest and highest value of PN, PS and PNS that fit the shares; None where no case exists."""
+    r1, c1, r0, c0 = shares.treated, shares.treated_without, shares.control, shares.control_with
+    # Within the treated: the share that has the event with the treatment and not without it.
+    needed = max(0.0, r1 - c1), min(r1, 1 - c1)
+    # Within the controls: the share that would have it with the treatment and does not without it.
+    produced = max(0.0, c0 - r0), min(1 - r0, c0)
+    weight = shares.treated_rows
+    return {'PN': tuple(v / r1 for v in needed) if r1 > 0 else None,
+            'PS': tuple(v / (1 - r0) for v in produced) if r0 < 1 else None,
+            'PNS': tuple(weight * a + (1 - weight) * b for a, b in zip(needed, produced))}
+
+
+def observed_and_estimated(d, counterfactual):
+    """The four shares for prepared rows. `counterfactual` is the engine's estimate of the two unobserved ones."""
+    treated = d.t == 1
+    without, with_ = counterfactual(d)
+    return Shares(float(d.y[treated].mean()), float(without), float(d.y[~treated].mean()), float(with_), float(treated.mean()))
+
+
+def _limited(shares):
+    return replace(shares, treated_without=float(np.clip(shares.treated_without, 0, 1)),
+                   control_with=float(np.clip(shares.control_with, 0, 1)))
+
+
+def method_ranges(d, counterfactual):
+    """The three ranges under one method, to compare methods; None where that method gives none."""
+    try:
+        shares = observed_and_estimated(d, counterfactual)
+    except FAILURES:
+        return None
+    if not _possible(shares):
+        return None
+    return {name: None if limits is None else list(limits) for name, limits in ranges(_limited(shares)).items()}
+
+
+def _possible(shares):
+    values = [shares.treated_without, shares.control_with]
+    return bool(np.isfinite(values).all() and min(values) >= -TOLERANCE and max(values) <= 1 + TOLERANCE)
+
+
+def _unavailable(reason):
+    return {'status': 'unavailable', 'reason': reason}
+
+
+def _intervals(d, counterfactual, single):
+    """Percentile bootstrap: for a range from its lower to its upper end, for a single value around it."""
+    spec = d.spec
+    if spec['uncertainty'] == 'none':
+        return _unavailable('Not requested.'), {}
+    if spec['method'] == 'propensity_score_matching':
+        return _unavailable('An ordinary bootstrap is not valid for matching, so none is substituted.'), {}
+    if len(d.t) > BOOTSTRAP_ROW_LIMIT:
+        return _unavailable(f'The full-refit bootstrap is limited to {BOOTSTRAP_ROW_LIMIT:,} observations.'), {}
+    rng = np.random.default_rng([spec['seed'], 4])
+    samples = {'PN': [], 'PS': [], 'PNS': []}
+    for _ in range(spec['bootstrap_reps']):
+        rows = rng.integers(0, len(d.t), len(d.t))
+        t = d.t[rows]
+        if t.min() == t.max():
+            continue
+        try:
+            shares = observed_and_estimated(replace(d, t=t, y=d.y[rows], x=d.x[rows]), counterfactual)
+        except FAILURES:
+            continue
+        if not np.isfinite([shares.treated_without, shares.control_with]).all():
+            continue
+        for name, limits in ranges(_limited(shares)).items():
+            if limits is not None:
+                samples[name].append(limits)
+    needed = max(MINIMUM_SAMPLES, MINIMUM_SUCCESS_SHARE * spec['bootstrap_reps'])
+    tail = (1 - spec['confidence']) / 2
+    result = {}
+    for name, values in samples.items():
+        if len(values) >= needed:
+            values = np.array(values)
+            result[name] = {'lower': float(np.quantile(values[:, 0], tail)),
+                            'upper': float(np.quantile(values[:, 0 if single else 1], 1 - tail))}
+    if not result:
+        return _unavailable('Too many bootstrap refits failed; no partial interval is presented.'), {}
+    return {'status': 'available', 'level': spec['confidence'], 'requested_replicates': spec['bootstrap_reps'],
+            'successful_replicates': len(samples['PNS']), 'seed': spec['seed'],
+            'method': ('Percentile bootstrap, the model refitted in every replicate; '
+                       + ('around the single value' if single else 'from the lower to the upper end of the range')),
+            'scope': 'Independent observations; excludes graph and unmeasured-confounding uncertainty.'}, result
+
+
+def _percent(value):
+    return f'{value:.1%}'
+
+
+def _span(low, high):
+    return f'about {_percent(low)}' if _percent(low) == _percent(high) else f'between {_percent(low)} and {_percent(high)}'
+
+
+def probabilities_of_causation(d, counterfactual, text):
+    """PN, PS and PNS for one prepared comparison, with the sentences that say what they mean here.
+
+    `text` turns a category value into the form the panel shows.
+    """
+    spec = d.spec
+    if not applies(spec):
+        return {'status': 'not_applicable',
+                'reason': ('A descriptive difference makes no causal claim, so it cannot say what the treatment caused.'
+                           if spec['method'] == 'descriptive_difference' else
+                           'PN, PS and PNS need two treatment values and an outcome with two values.')}
+    with_treatment = f"{spec['treatment']} = {text(spec['treatment_value'])}"
+    without_treatment = f"{spec['treatment']} = {text(spec['control_value'])}"
+    event = f"{spec['outcome']} = {text(spec['event_value'])}"
+    try:
+        shares = observed_and_estimated(d, counterfactual)
+    except FAILURES as exc:
+        return _unavailable(str(exc) or 'The shares without and with the treatment could not be estimated.')
+    if not _possible(shares):
+        return _unavailable(
+            f'The model puts the share with {event} under the other treatment outside 0–100% '
+            f'({_percent(shares.treated_without)} for the treated, {_percent(shares.control_with)} for the controls). '
+            'Choose logistic outcome regression, weighting or matching.')
+    shares = _limited(shares)
+    limits = ranges(shares)
+    assumed = bool(spec.get('monotonic_effect'))
+    fits = shares.treated >= shares.treated_without - TOLERANCE and shares.control_with >= shares.control - TOLERANCE
+    single = assumed and fits
+    interval, spread = _intervals(d, counterfactual, single)
+
+    had_event = int(((d.t == 1) & (d.y == 1)).sum())
+    no_event = int(((d.t == 0) & (d.y == 0)).sum())
+    definitions = (
+        ('PN', 'Probability of necessity', had_event,
+         f'Of the {had_event:,} observations with {with_treatment} and {event}: what share would not have had {event} '
+         f'under {without_treatment}?'),
+        ('PS', 'Probability of sufficiency', no_event,
+         f'Of the {no_event:,} observations with {without_treatment} and without {event}: what share would have had '
+         f'{event} under {with_treatment}?'),
+        ('PNS', 'Probability of necessity and sufficiency', len(d.t),
+         f'Of all {len(d.t):,} observations: what share would have {event} under {with_treatment}, but not under '
+         f'{without_treatment}?'),
+    )
+    quantities = []
+    for name, label, count, question in definitions:
+        item = {'id': name, 'label': label, 'question': question, 'observations': count, 'status': 'available',
+                'lower': None, 'upper': None, 'value': None, 'interval': spread.get(name)}
+        if limits[name] is None:
+            item.update(status='unavailable', answer='No such observation in this comparison.')
+        else:
+            low, high = limits[name]
+            item.update(lower=float(low), upper=float(high), value=float(low) if single else None)
+            item['answer'] = (f'{_percent(low)} under the assumption; {_span(low, high)} without it.' if single
+                              else f'{_span(low, high)}.'.capitalize())
+        quantities.append(item)
+
+    notes = []
+    if assumed and not fits:
+        notes.append(
+            f'You assumed that the treatment never prevents {event}, but the method estimates a lower share with {event} '
+            'under the treatment in at least one group. The two do not go together, so no single values are given.')
+    if shares.treated < shares.treated_without and shares.control_with < shares.control:
+        notes.append(
+            f'The treatment lowers the share with {event} here, so the lower ends are 0%. To ask what the treatment '
+            'prevents, select the other outcome value as the event.')
+    for group, count in (('PN', had_event), ('PS', no_event)):
+        if 0 < count < SMALL_GROUP:
+            notes.append(f'{group} rests on only {count} observation{"s" if count != 1 else ""}.')
+    return {
+        'status': 'available', 'reason': '', 'monotonic_effect_assumed': assumed, 'single_values': single,
+        'quantities': quantities, 'interval': interval,
+        'shares': {'treated_observed': shares.treated, 'treated_without_treatment': shares.treated_without,
+                   'control_observed': shares.control, 'control_with_treatment': shares.control_with,
+                   'treated_fraction': shares.treated_rows},
+        'basis': (
+            f'With {with_treatment}, {_percent(shares.treated)} had {event}; under {without_treatment} an estimated '
+            f'{_percent(shares.treated_without)} of the same observations would have had it. With {without_treatment}, '
+            f'{_percent(shares.control)} had it; under {with_treatment} an estimated {_percent(shares.control_with)} '
+            'of them would have.'),
+        'notes': notes, 'reference': REFERENCE}

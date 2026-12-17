@@ -65,6 +65,40 @@ describe('Reviewed comparison panel',()=>{
    ['Propensity matching','Does not apply','Matching needs at least one adjustment variable.'],['Unadjusted difference, same rows','-39.88 percentage points','Shown for scale.']])
   expect(w.findAll('.check').at(3).findAll('tbody tr').map(r=>r.text())).toEqual(['5%-19.00 percentage points'])
  })
+ // PN, PS and PNS
+ const item=(id,lower,upper,value=null)=>({id,label:`Name of ${id}`,question:`Question of ${id}?`,observations:10,status:'available',lower,upper,value,answer:`Answer of ${id}.`,interval:{lower:lower-.01,upper}})
+ const causation={status:'available',reason:'',monotonic_effect_assumed:false,single_values:false,quantities:[item('PN',.856,1),item('PS',.226,.255),item('PNS',.321,.373)],
+  interval:{status:'available',level:.95},shares:{},basis:'With T = 1, 42.7% had Y = 1.',notes:['PN rests on only 4 observations.'],reference:'Tian and Pearl (2000)'}
+ const causationText=w=>w.find('.causation').text()
+ it('shows PN, PS and PNS with their question, the interval and an explanation',async()=>{
+  const w=await recordedPanel({...recorded,probabilities_of_causation:causation})
+  expect(w.findAll('.causation tbody tr').map(r=>r.findAll('td').map(c=>c.text()))).toEqual([['Question of PN?','Answer of PN.','84.6% to 100.0%'],['Question of PS?','Answer of PS.','21.6% to 25.5%'],['Question of PNS?','Answer of PNS.','31.1% to 37.3%']])
+  for(const part of ['Ranges: every value in between','95% bootstrap interval','With T = 1, 42.7% had Y = 1.','PN rests on only 4 observations.','Why a range?','When is there a single value?','do not report a single number'])expect(causationText(w)).toContain(part)
+ })
+ it('says why there are none, or why an interval is missing',async()=>{
+  const w=await recordedPanel({...recorded,probabilities_of_causation:{status:'not_applicable',reason:'They need an outcome with two values.'}})
+  expect(causationText(w)).toContain('Not available. They need an outcome with two values.');expect(w.find('.causation table').exists()).toBe(false)
+  const matching={...causation,single_values:true,quantities:causation.quantities.map(q=>({...q,interval:null})),interval:{status:'unavailable',reason:'Not valid for matching.'}}
+  const m=await recordedPanel({...recorded,probabilities_of_causation:matching})
+  expect(causationText(m)).toContain('Sampling uncertainty unavailable: Not valid for matching.');expect(causationText(m)).toContain('Single values under your assumption')
+  // A run recorded before these quantities existed.
+  expect((await recordedPanel()).find('.causation').exists()).toBe(false)
+ })
+ it('asks for the assumption only where it applies, and sends it only when ticked',async()=>{
+  const w=await reviewed(),assumption=()=>w.findAll('label').find(l=>l.text().startsWith('For PN, PS and PNS'))
+  const sent=()=>{mocks.post.mockClear();return runAndCapture(w)}
+  expect((await sent())).not.toHaveProperty('monotonic_effect')
+  await assumption().find('input').setValue(true);expect((await sent()).monotonic_effect).toBe(true)
+  await methodSelect(w).setValue('descriptive_difference');await flushPromises()
+  expect(assumption()).toBeUndefined();expect((await sent())).not.toHaveProperty('monotonic_effect')
+ })
+ it('compares the ranges of the other methods, if the checks have them',async()=>{
+  const [first,...others]=checked.checks,ranges={PN:[.605,1],PS:null,PNS:[.259,.384]}
+  const w=await recordedPanel();mocks.post.mockResolvedValueOnce({data:{...checked,checks:[{...first,estimates:first.estimates.map((e,i)=>i?e:{...e,probabilities_of_causation:ranges})},...others]}})
+  await checksButton(w).trigger('click');await flushPromises()
+  const rows=w.findAll('.check').at(0).findAll('tbody tr').map(r=>r.findAll('td').map(c=>c.text()).slice(1,4))
+  expect(rows).toEqual([['60.5% to 100.0%','Not available','25.9% to 38.4%'],['–','–','–'],['–','–','–'],['–','–','–']])
+ })
  it('a refused check is explained next to the button',async()=>{
   const w=await recordedPanel();mocks.post.mockRejectedValueOnce({response:{data:{error:'The saved data, the graph or the application changed after this comparison was recorded.'}}})
   await checksButton(w).trigger('click');await flushPromises()

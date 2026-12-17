@@ -46,6 +46,18 @@ class AnalysisApiTests(TestCase):
         self.assertEqual(preview.status_code,200,preview.content);self.assertEqual(CausalGraph.objects.count(),n)
         total=RunRecord.objects.count();restored=self.client.post('/api/analysis/bundles/restore/',{'graph_id':self.graph_id,'bundle':file(),'confirmed':'true','approval_digest':preview.json()['approval_digest']},format='multipart')
         self.assertEqual(restored.status_code,200,restored.content);self.assertNotEqual(restored.json()['graph_id'],self.graph_id);self.assertEqual(RunRecord.objects.count(),total)
+    def test_probabilities_of_causation_are_recorded_exported_and_restored(self):
+        r=self.run_comparison({**self.configuration(),'monotonic_effect':True,'bootstrap_reps':60});self.assertEqual(r.status_code,200,r.content)
+        block=r.json()['probabilities_of_causation'];self.assertEqual(block['status'],'available');self.assertTrue(block['monotonic_effect_assumed'])
+        self.assertEqual([q['id'] for q in block['quantities']],['PN','PS','PNS'])
+        self.assertIn('Campaign = 1 and Purchase = 1',block['quantities'][0]['question'])
+        url=f"/api/workspace/runs/{r.json()['run_id']}/bundle/";exported=self.client.get(url+'?file_format=json').json()
+        self.assertEqual(exported['result']['probabilities_of_causation'],block);self.assertIs(exported['p1']['specification']['monotonic_effect'],True)
+        f=io.BytesIO(self.client.get(url+'?file_format=zip').content);f.name='analysis.zip'
+        preview=self.client.post('/api/analysis/bundles/preview/',{'graph_id':self.graph_id,'bundle':f},format='multipart')
+        self.assertEqual(preview.status_code,200,preview.content);self.assertIs(preview.json()['specification']['monotonic_effect'],True)
+        checks=self.client.post('/api/analysis/checks/',{'run_id':r.json()['run_id']},format='json');self.assertEqual(checks.status_code,200,checks.content)
+        plain=self.run_comparison();self.assertNotIn('monotonic_effect',plain.json()['specification'])
     def test_named_history_and_comparison(self):
         a=self.run_comparison();b=self.run_comparison({**self.configuration(),'name':'Campaign B','method':'linear_regression'})
         self.assertEqual(a.status_code,200,a.content);self.assertEqual(b.status_code,200,b.content)

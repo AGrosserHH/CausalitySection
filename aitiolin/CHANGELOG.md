@@ -1,5 +1,21 @@
 # Changelog
 
+## Probabilities of necessity and sufficiency — 2026-12-17
+
+Not yet part of a tagged version. No existing number changes.
+
+- Reviewed comparison shows PN, PS and PNS for two treatment values and an outcome with two values: in
+  what share of the cases the event would have stayed away without the treatment, in what share of
+  the others the treatment would have produced it, and for what share of all it makes the difference.
+  Each comes with the question in the names of your variables, a bootstrap interval where the method
+  allows one, and an explanation in the panel.
+- They are ranges (the bounds of Tian and Pearl 2000), because nobody is observed both with and without
+  the treatment. Single values are given only if you assume that the treatment never prevents the
+  event for anyone (`monotonic_effect`), and not where the estimates contradict that.
+- The checks of a comparison list the ranges under every estimator. In the churn sample PN starts at
+  61% with linear regression and at 99% with weighting, so one number would not be a finding.
+- A bundle recorded with the assumption cannot be restored by an earlier version. Others can.
+
 ## Fixes to estimates, sensitivity and rejected questions — 2026-12-17
 
 Not yet part of a tagged version. Results change where the treatment or the outcome has missing

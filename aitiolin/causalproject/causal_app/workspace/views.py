@@ -17,6 +17,7 @@ from rest_framework.decorators import api_view, parser_classes
 from rest_framework.parsers import MultiPartParser, FormParser
 
 from causal_app.models import CausalEdge, CausalGraph, Variable
+from causal_app.reading import ColumnCountError, read_csv_text
 from causal_app.services import canvas_positions
 from .core import LIMITATIONS, contained_path, json_ready, make_bundle
 from .guard import reply, request_payload
@@ -36,13 +37,17 @@ def parse_csv(content):
         raise WorkspaceError("CSV exceeds the configured size limit.", 413)
     try:
         text = content.decode("utf-8-sig")
-        header = next(csv.reader(io.StringIO(text)))
+        header = [name.strip() for name in next(csv.reader(io.StringIO(text)))]
+        if len(header) == 1 and any(separator in header[0] for separator in (";", "\t")):
+            raise WorkspaceError("The columns must be separated by commas, not by semicolons or tabs.")
         if not 2 <= len(header) <= 250 or len(set(header)) != len(header):
             raise WorkspaceError("CSV needs 2–250 uniquely named columns.")
-        if any(not name.strip() or len(name) > 100 for name in header):
+        if any(not name or len(name) > 100 for name in header):
             raise WorkspaceError("Column names must be non-empty and at most 100 characters.")
-        frame = pd.read_csv(io.StringIO(text), nrows=100001)
-    except (UnicodeDecodeError, StopIteration, pd.errors.ParserError, pd.errors.EmptyDataError):
+        frame = read_csv_text(text, nrows=100001)
+    except ColumnCountError as exc:
+        raise WorkspaceError(str(exc)) from None
+    except (UnicodeDecodeError, StopIteration, csv.Error, pd.errors.ParserError, pd.errors.EmptyDataError):
         raise WorkspaceError("Upload a well-formed UTF-8 CSV.") from None
     if frame.empty or len(frame) > 100000:
         raise WorkspaceError("CSV must contain 1–100,000 observations.")

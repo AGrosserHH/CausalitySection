@@ -125,8 +125,11 @@ class AssessQueryResponseSerializer(serializers.Serializer):
     )
     iv_candidates = serializers.ListField(child=serializers.CharField(), required=False)
     frontdoor_variables = serializers.ListField(child=serializers.CharField(), required=False)
-    overlap_ok = serializers.BooleanField()
+    # Null: overlap was not assessed. overlap_status is ok, warning, none or not_assessed.
+    overlap_ok = serializers.BooleanField(allow_null=True)
+    overlap_status = serializers.CharField(required=False, default="not_assessed")
     overlap_warnings = serializers.ListField(child=serializers.CharField(), default=list)
+    overlap_note = serializers.CharField(required=False, allow_blank=True, default="")
     badge = serializers.ChoiceField(choices=["trust", "caution", "reject"])
     reasons = serializers.ListField(child=serializers.CharField(), default=list)
     dag_valid = serializers.BooleanField(default=True)
@@ -369,7 +372,12 @@ class TimeSeriesEdgeStabilitySerializer(serializers.Serializer):
     direction_consistency = serializers.FloatField(allow_null=True)
     window_strengths = serializers.ListField(child=serializers.FloatField(allow_null=True), default=list)
     valid_windows = serializers.IntegerField(required=False, default=0)
+    # Probability of an association at least this strong between unrelated series, corrected
+    # for the number of lags tried.
+    chance_p = serializers.FloatField(required=False, allow_null=True)
+    # supported, weak, rejected, within_chance, direction_unstable, insufficient_evidence, not_assessed
     status = serializers.CharField()
+    note = serializers.CharField(required=False, allow_blank=True, default="")
 
 
 class DynamicGraphEdgeSerializer(serializers.Serializer):
@@ -379,6 +387,7 @@ class DynamicGraphEdgeSerializer(serializers.Serializer):
     best_lag = serializers.IntegerField(required=False, allow_null=True)
     pairs = serializers.IntegerField(required=False, default=0)
     direction = serializers.IntegerField(required=False, allow_null=True)
+    chance_p = serializers.FloatField(required=False, allow_null=True)
     status = serializers.CharField()
 
 
@@ -393,6 +402,8 @@ class TimeSeriesAnalysisResponseSerializer(serializers.Serializer):
     mode = serializers.CharField()
     time_column = serializers.CharField()
     time_kind = serializers.CharField(required=False)
+    # What one lag is: "1 year", "1 business day", or "1 row" where the times are irregular.
+    time_step = serializers.CharField(required=False, allow_blank=True)
     entity_column = serializers.CharField(required=False, allow_blank=True)
     window_count = serializers.IntegerField()
     requested_window_count = serializers.IntegerField(required=False)

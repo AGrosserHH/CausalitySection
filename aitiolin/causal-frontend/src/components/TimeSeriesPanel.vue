@@ -50,9 +50,11 @@
               <span> | strength {{ formatMetric(edge.mean_strength) }}</span>
               <span> | stability {{ formatMetric(edge.stability) }}</span>
               <span v-if="edge.window_strengths?.length"> | measured in {{ edge.valid_windows ?? 0 }} of {{ edge.window_strengths.length }} windows</span>
+              <span v-if="finite(edge.chance_p)"> | p = {{ formatMetric(edge.chance_p) }}</span>
+              <span v-if="edge.note"> | {{ edge.note }}</span>
             </li>
           </ul>
-          <p class="card-note">Strength and stability use only the windows with enough observations. An edge needs at least two such windows to be classified. The lag is the one most windows chose. Strength ignores the sign: an edge that is clearly positive in one window and clearly negative in another is reported as changing direction, not as supported. Missing values are not filled in.</p>
+          <p class="card-note">Strength and stability use only the windows with enough observations. An edge needs at least two such windows to be classified. The lag is the one most windows chose. Strength ignores the sign: an edge that is clearly positive in one window and clearly negative in another is reported as changing direction, not as supported. Missing values are not filled in. p is how often unrelated series would show an association this strong, with the number of lags tried and the slow movement of the series taken into account. Above 0.05 the edge counts as not distinguishable from chance, however strong it looks.</p>
         </article>
 
         <article class="panel-card">
@@ -68,7 +70,7 @@
               </div>
               <ul class="compact-list">
                 <li v-for="edge in window.edges || []" :key="`${window.label}-${edge.source}-${edge.target}`">
-                  {{ edge.source }} -> {{ edge.target }} | {{ edge.status === 'insufficient_evidence' ? 'not enough observations' : `${directionText(edge.direction)}${formatMetric(edge.strength)}` }} | lag {{ edge.best_lag ?? 'n/a' }}<template v-if="edge.pairs"> | {{ edge.pairs }} observed pairs</template>
+                  {{ edge.source }} -> {{ edge.target }} | {{ edge.status === 'insufficient_evidence' ? 'not enough observations' : edge.status === 'not_assessed' ? 'not assessed' : `${directionText(edge.direction)}${formatMetric(edge.strength)}` }} | lag {{ edge.best_lag ?? 'n/a' }}<template v-if="edge.pairs"> | {{ edge.pairs }} observed pairs</template><template v-if="edge.status === 'within_chance'"> | not distinguishable from chance</template>
                 </li>
               </ul>
             </div>
@@ -117,6 +119,10 @@ defineEmits([
   "update:max-lag",
 ])
 
+function finite(value) {
+  return value !== null && value !== undefined && Number.isFinite(Number(value))
+}
+
 function formatMetric(value) {
   // Number(null) is 0: a missing value must not be shown as a measured zero.
   if (value === null || value === undefined || value === "") {
@@ -130,10 +136,12 @@ function formatMetric(value) {
 }
 
 function statusText(status) {
-  if (status === "direction_unstable") {
-    return "direction changes between windows"
-  }
-  return status === "insufficient_evidence" ? "not enough evidence" : status
+  return {
+    direction_unstable: "direction changes between windows",
+    insufficient_evidence: "not enough evidence",
+    within_chance: "not distinguishable from chance",
+    not_assessed: "not assessed",
+  }[status] || status
 }
 
 // The lag most windows chose, and in how many of them. Several lags chosen equally often are a tie:

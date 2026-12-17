@@ -10,6 +10,9 @@ describe("evidence presentation", () => {
     expect(evidenceStatus({})).toContain("Not run")
     expect(evidenceStatus({ status: "failed" })).toContain("contradiction")
     expect(evidenceStatus({ status: "passed" })).toContain("No contradiction")
+    // That a refuter ran is not that it passed.
+    expect(evidenceStatus({ status: "ok", passed: false })).toContain("Potential contradiction")
+    expect(evidenceStatus({ status: "ok", passed: true })).toContain("No contradiction")
   })
   it("does not fabricate a sensitivity curve", () => {
     expect(sweepGeometry([])).toBe(null)

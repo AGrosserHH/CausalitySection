@@ -65,4 +65,15 @@ describe("Time-series panel", () => {
     expect(text).toContain("D -> B | not enough observations | lag n/a")
     expect(text).not.toContain("0 observed pairs")
   })
+
+  it("says when a strong association is no more than chance, and why an edge is not assessed", () => {
+    const text = show([
+      { ...edge, best_lag: 2, mean_strength: 0.6, chance_p: 0.31, status: "within_chance" },
+      { source: "C", target: "B", best_lag: null, mean_strength: null, stability: null, window_strengths: [null], valid_windows: 0, chance_p: null, status: "not_assessed", note: "C has three or more categories" },
+    ], [{ label: "Window 1", start: "2000", end: "2005", edges: [{ source: "C", target: "B", strength: null, best_lag: null, pairs: 0, status: "not_assessed" }] }])
+    expect(text).toContain("A -> B | not distinguishable from chance | lag 2")
+    expect(text).toContain("p = 0.3100")
+    expect(text).toContain("C has three or more categories")
+    expect(text).toContain("C -> B | not assessed | lag n/a")
+  })
 })

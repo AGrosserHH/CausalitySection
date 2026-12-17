@@ -23,11 +23,11 @@
       </article>
       <article class="assessment-card">
         <h4>Overlap</h4>
-        <p><strong>Status:</strong> {{ result.overlap_ok ? 'ok' : 'warning' }}</p>
+        <p><strong>Status:</strong> {{ overlapStatus }}</p>
         <ul v-if="result.overlap_warnings?.length" class="compact-list">
           <li v-for="warning in result.overlap_warnings" :key="warning">{{ warning }}</li>
         </ul>
-        <p v-else>No overlap warnings.</p>
+        <p v-if="result.overlap_note" class="card-note">{{ result.overlap_note }}</p>
       </article>
     </div>
 
@@ -105,14 +105,25 @@
 </template>
 
 <script setup>
-defineProps({
+import { computed } from "vue"
+
+const props = defineProps({
   result: {
     type: Object,
     default: null,
   },
 })
 
+// Not assessed is neither "ok" nor a warning.
+const overlapStatus = computed(() => ({
+  ok: "ok", warning: "weak", none: "none", not_assessed: "not assessed",
+})[props.result?.overlap_status] || (props.result?.overlap_ok ? "ok" : "warning"))
+
 function formatMetric(value) {
+  // Number(null) is 0: a missing value must not be shown as a measured zero.
+  if (value === null || value === undefined) {
+    return "n/a"
+  }
   const parsed = Number(value)
   if (!Number.isFinite(parsed)) {
     return "n/a"

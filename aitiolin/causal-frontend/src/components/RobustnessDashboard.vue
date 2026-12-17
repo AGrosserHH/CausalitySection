@@ -19,7 +19,7 @@
       <article v-if="result.diagnostics?.length">
         <h4>Assumptions and warnings</h4>
         <ul>
-          <li v-for="note in codingWarnings" :key="`coding-${note.variable}`"><strong>Coding of {{ note.variable }}:</strong> {{ note.message }}</li>
+          <li v-for="(note, index) in codingWarnings" :key="`coding-${note.variable}-${index}`"><strong>Coding of {{ note.variable }}:</strong> {{ note.message }}</li>
           <li v-for="item in result.diagnostics" :key="item.label"><strong>{{ item.label }}:</strong> {{ item.value }} — {{ item.details }}</li>
         </ul>
       </article>
@@ -32,7 +32,8 @@
         <article><h4>Individual refutations</h4>
           <p v-if="!Object.keys(result.refutations || {}).length">No refutations recorded.</p>
           <ul><li v-for="(value, key) in result.refutations || {}" :key="key"><strong>{{ key.replaceAll('_', ' ') }}</strong>: {{ evidenceStatus(value) }}
-            <span v-if="finite(value.delta) !== null"> · change {{ metric(value.delta) }}</span>
+            <span v-if="value.verdict"> · {{ value.verdict }}</span>
+            <span v-else-if="finite(value.delta) !== null"> · change {{ metric(value.delta) }}</span>
             <details><summary>Check details</summary><pre>{{ JSON.stringify(value, null, 2) }}</pre></details>
           </li></ul>
         </article>
@@ -74,7 +75,7 @@
       <details class="secondary-score">
         <summary>Optional composite diagnostic summary</summary>
         <p><strong>{{ scoreLabel }}</strong></p>
-        <p>A heuristic aggregation of the checks implemented in this version. It is not a confidence level, probability of causal correctness, pass/fail decision or certification.</p>
+        <p>The average of how closely the estimators agree, the share of refuters that found what they should, and the share of assumed confounder strengths at which the estimate keeps its sign. It is not a confidence level, probability of causal correctness, pass/fail decision or certification.</p>
       </details>
     </template>
     <p v-else-if="!running">No diagnostic results yet.</p>

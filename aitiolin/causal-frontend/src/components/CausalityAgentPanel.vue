@@ -281,6 +281,7 @@
           <span class="estimation-icon">{{ estimation.status === "success" ? "✓" : "⚠" }}</span>
           {{ estimation.status === "success" ? "Estimation complete" : "Analysis not possible" }}
         </h4>
+        <OutdatedNote :text="estimationOutdated" />
 
         <template v-if="estimation.status === 'success'">
           <div class="estimation-grid">
@@ -322,6 +323,7 @@
     <template v-if="comparison">
       <div :class="['stage-block', 'comparison-block', `comparison-${comparison.stability?.verdict || 'unknown'}`]">
         <h4 class="stage-title">Competing-model comparison</h4>
+        <OutdatedNote :text="comparisonOutdated" />
         <p class="reasoning-text comparison-summary">{{ comparison.stability?.summary }}</p>
 
         <div class="comparison-grid">
@@ -347,6 +349,7 @@
 </template>
 
 <script setup>
+import OutdatedNote from "./OutdatedNote.vue"
 import { computed, ref, watch } from "vue"
 
 import { buildInterpretation, formatEffectValue, interpretEffect, methodLabel } from "../composables/useInferenceFormatting"
@@ -379,6 +382,14 @@ const props = defineProps({
   estimation: {
     type: Object,
     default: null,
+  },
+  estimationOutdated: {
+    type: String,
+    default: "",
+  },
+  comparisonOutdated: {
+    type: String,
+    default: "",
   },
   comparison: {
     type: Object,

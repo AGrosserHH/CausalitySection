@@ -8,7 +8,7 @@ from django.urls import URLPattern
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 
-from .core import parse_seed
+from .core import json_ready, parse_seed, redact
 from .llm import ConsentRequired
 from .runtime import current_request, seeded
 from .service import (WorkspaceError, owned_graph, query_for, release, reserve,
@@ -82,13 +82,16 @@ def guard(view, operation):
             with rng:
                 response = view(request, *args, **kwargs)
             data = getattr(response, "data", None)
+            if data is not None and not getattr(response, "is_rendered", True):
+                # A NaN or an infinity is not valid JSON. Rendering happens after this function has
+                # recorded the operation, so it would turn a finished operation into a 500.
+                response.data = data = json_ready(data)
             if graph is not None:
                 track_files(workspace, graph, data)
                 if isinstance(data, dict) and data.get("graph_image"):
                     data["graph_image"] = f"/api/workspace/graphs/{graph.pk}/image/"
                 if operation == "agent_apply_cleaning" and response.status_code < 400:
                     owner = graph.ownership
-                    from .core import redact
                     owner.cleaning_history = [*owner.cleaning_history,
                         {"at": timezone.now().isoformat(), "request": redact(payload), "result": redact(data)}]
                     owner.save(update_fields=["cleaning_history"])

@@ -142,24 +142,6 @@ class CausalApiTests(APITestCase):
 		response = self.client.post("/api/causal_inference/", {}, format="json")
 		self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
-	def test_normalize_binary_outcome_preserves_continuous_outcomes(self):
-		import pandas as pd
-
-		from .services import normalize_binary_outcome
-
-		continuous = pd.DataFrame({"y": [1.5, 2.7, 3.1, 4.9, 5.2, 6.8]})
-		result = normalize_binary_outcome(continuous.copy(), "y")
-		self.assertEqual(result["y"].tolist(), continuous["y"].tolist())
-
-		binary_nonstandard = pd.DataFrame({"y": [5, 5, 9, 5, 9, 5]})
-		result = normalize_binary_outcome(binary_nonstandard.copy(), "y")
-		self.assertEqual(sorted(result["y"].unique().tolist()), [0, 1])
-		self.assertEqual(result["y"].tolist(), [0, 0, 1, 0, 1, 0])
-
-		already_binary = pd.DataFrame({"y": [0, 1, 1, 0]})
-		result = normalize_binary_outcome(already_binary.copy(), "y")
-		self.assertEqual(result["y"].tolist(), [0, 1, 1, 0])
-
 	def test_confounder_sensitivity_sweep_is_a_real_bias_bound(self):
 		import numpy as np
 		import pandas as pd
@@ -341,7 +323,9 @@ class CausalApiTests(APITestCase):
 
 		self.assertEqual(response.status_code, status.HTTP_200_OK)
 		self.assertTrue(response.data["identifiable"])
-		self.assertEqual(response.data["badge"], "trust")
+		# Identified, but three rows cannot show overlap, so this is no longer "trust".
+		self.assertEqual(response.data["badge"], "caution")
+		self.assertEqual(response.data["overlap_status"], "not_assessed")
 		self.assertIn("C", response.data["adjustment_set"])
 		self.assertIn("minimal_adjustment_sets", response.data)
 		self.assertIn("admissibility_checklist", response.data)

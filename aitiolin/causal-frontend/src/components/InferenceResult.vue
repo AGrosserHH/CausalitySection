@@ -2,8 +2,9 @@
   <section v-if="hasResult" class="inference-result">
     <header class="result-header">
       <h3>Inference Result</h3>
-      <span class="result-pill">Completed</span>
+      <span v-if="!outdated" class="result-pill">Completed</span>
     </header>
+    <OutdatedNote :text="outdated" />
 
     <div class="result-grid">
       <article class="result-card">
@@ -21,7 +22,7 @@
     </div>
 
     <ul v-if="codingNotes.length" class="coding-notes">
-      <li v-for="note in codingNotes" :key="note.variable" :class="`coding-${note.severity}`">
+      <li v-for="(note, index) in codingNotes" :key="`${note.variable}-${index}`" :class="`coding-${note.severity}`">
         <strong>{{ note.severity === 'warning' ? 'Check the coding' : 'Coding' }}:</strong> {{ note.message }}
       </li>
     </ul>
@@ -50,12 +51,17 @@
 </template>
 
 <script setup>
+import OutdatedNote from "./OutdatedNote.vue"
 import PrivateGraphImage from "./PrivateGraphImage.vue"
 import { computed } from "vue"
 
 import { formatEffectValue, interpretEffect, methodLabel as sharedMethodLabel } from "../composables/useInferenceFormatting"
 
 const props = defineProps({
+  outdated: {
+    type: String,
+    default: "",
+  },
   inferenceResult: {
     type: [String, Number, null],
     default: null,

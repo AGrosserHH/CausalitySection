@@ -4,6 +4,7 @@ import os
 
 import networkx as nx
 import pandas as pd
+from django.core.files.base import ContentFile
 from django.db import transaction
 from rest_framework.decorators import api_view, parser_classes
 from rest_framework.parsers import FormParser, MultiPartParser
@@ -21,6 +22,7 @@ from .agent_service import (
 )
 from .models import CausalEdge, CausalGraph, EdgeEvidence, Variable
 from .openai_service import suggest_edges_with_openai, suggest_model_with_openai
+from .reading import read_csv_file
 from .serializers import (
     AgentApplyCleaningRequestSerializer,
     AgentApplyCleaningResponseSerializer,
@@ -57,6 +59,7 @@ from .serializers import (
 )
 from .services import (
     analyze_time_series_graph,
+    assess_overlap,
     build_admissibility_summary,
     build_dot_graph,
     compute_confounder_sensitivity_sweep,
@@ -67,7 +70,7 @@ from .services import (
     estimate_effect,
     get_causal_model_class,
     generate_graph_image,
-    normalize_binary_outcome,
+    judge_refutations,
     preprocess_data_frame_for_causal,
     run_estimator_comparison,
     run_refutations_and_sensitivity,
@@ -77,6 +80,7 @@ from .services import (
     variable_coding_notes,
     verify_proposed_edges,
 )
+from .workspace.core import json_ready
 
 logger = logging.getLogger("causal")
 
@@ -103,12 +107,22 @@ def _read_effective_dataframe(graph):
             status=400,
         )
     try:
-        data_frame = pd.read_csv(dataset_path)
+        data_frame = read_csv_file(dataset_path)
     except ConsentRequired:
         raise
     except Exception as exc:
         return None, None, Response({"error": f"Failed to read dataset: {exc}"}, status=400)
     return data_frame, source, None
+
+
+CYCLE_MESSAGE = "The causal graph contains cycles (must be a DAG)."
+
+
+def _roles_problem(treatment_name, outcome_name):
+    """Why these two variables are no query, or an empty string."""
+    if treatment_name == outcome_name:
+        return "Treatment and outcome must be two different variables."
+    return ""
 
 
 def _canvas_edges_context(graph):
@@ -153,7 +167,7 @@ def upload_csv(request):
     graph.data_file.save(file_obj.name, file_obj, save=True)
 
     try:
-        data_frame = pd.read_csv(graph.data_file.path)
+        data_frame = read_csv_file(graph.data_file.path)
     except ConsentRequired:
         raise
     except Exception as exc:
@@ -168,7 +182,7 @@ def upload_csv(request):
         variable = Variable.objects.create(name=column, graph=graph)
         variables.append({"id": variable.id, "name": variable.name})
 
-    preview_data = data_frame.head(3).to_dict(orient="records")
+    preview_data = json_ready(data_frame.head(3).to_dict(orient="records"))
     response_payload = {
         "graph_id": graph.id,
         "graph_name": graph.name,
@@ -207,25 +221,25 @@ def save_graph(request):
     else:
         graph = CausalGraph.objects.create(name=name)
 
+    # Check the whole request before anything is written. Returning an error from inside the
+    # transaction commits it: a rejected request used to leave the graph without its edges.
+    variables = {variable.name: variable for variable in graph.variables.all()}
+    node_positions = {}
+    for node in nodes:
+        if node["name"] not in variables:
+            return Response({"error": f"Variable '{node['name']}' not found in this graph."}, status=400)
+        position = node.get("position")
+        if position:
+            node_positions[node["name"]] = {"x": float(position["x"]), "y": float(position["y"])}
+    for edge in edges:
+        if edge["source"] not in variables or edge["target"] not in variables:
+            return Response(
+                {"error": f"Variable '{edge['source']}' or '{edge['target']}' not found in this graph."},
+                status=400,
+            )
+
     try:
         with transaction.atomic():
-            valid_variable_names = set(graph.variables.values_list("name", flat=True))
-            node_positions = {}
-            for node in nodes:
-                node_name = node["name"]
-                if node_name not in valid_variable_names:
-                    return Response(
-                        {"error": f"Variable '{node_name}' not found in this graph."},
-                        status=400,
-                    )
-
-                position = node.get("position")
-                if position:
-                    node_positions[node_name] = {
-                        "x": float(position["x"]),
-                        "y": float(position["y"]),
-                    }
-
             graph.name = name
             graph.node_positions = node_positions
             graph.save(update_fields=["name", "node_positions"])
@@ -233,23 +247,8 @@ def save_graph(request):
             graph.edges.all().delete()
 
             for edge in edges:
-                source_name = edge["source"]
-                target_name = edge["target"]
+                source_var, target_var = variables[edge["source"]], variables[edge["target"]]
                 directed = edge["directed"]
-
-                try:
-                    source_var = Variable.objects.get(name=source_name, graph=graph)
-                    target_var = Variable.objects.get(name=target_name, graph=graph)
-                except Variable.DoesNotExist:
-                    return Response(
-                        {
-                            "error": (
-                                f"Variable '{source_name}' or '{target_name}' "
-                                "not found in this graph."
-                            )
-                        },
-                        status=400,
-                    )
 
                 edge_object = CausalEdge.objects.create(
                     graph=graph,
@@ -349,6 +348,10 @@ def causal_inference(request):
     treatment_name = treatment_var.name
     outcome_name = outcome_var.name
 
+    problem = _roles_problem(treatment_name, outcome_name)
+    if problem:
+        return Response({"error": problem}, status=400)
+
     if treatment_name not in data_frame.columns or outcome_name not in data_frame.columns:
         return Response(
             {"error": "Treatment or outcome variable not found in dataset."},
@@ -382,12 +385,11 @@ def causal_inference(request):
 
     if not nx.is_directed_acyclic_graph(directed_graph):
         return Response(
-            {"error": "The causal graph contains cycles (must be a DAG)."},
+            {"error": CYCLE_MESSAGE},
             status=400,
         )
 
     try:
-        data_frame = normalize_binary_outcome(data_frame, outcome_name)
         inference_result = estimate_effect(
             data_frame,
             treatment_name,
@@ -415,7 +417,9 @@ def causal_inference(request):
         "estimand_string": inference_result["estimand_string"],
         # Text columns were turned into numbers before estimation; say how, because for
         # more than two categories the coding decides what the number means.
-        "variable_coding": variable_coding_notes(raw_data_frame, data_frame, treatment_name, outcome_name),
+        "variable_coding": variable_coding_notes(
+            raw_data_frame, data_frame, treatment_name, outcome_name, other_names=list(node_names)
+        ),
     }
     response_serializer = CausalInferenceResponseSerializer(data=response_payload)
     response_serializer.is_valid(raise_exception=True)
@@ -470,19 +474,9 @@ def openai_draft_graph(request):
     except CausalGraph.DoesNotExist:
         return Response({"error": "Graph not found."}, status=404)
 
-    if not graph.data_file:
-        return Response({"error": "No dataset file linked to graph."}, status=400)
-
-    dataset_path = graph.data_file.path
-    if not os.path.exists(dataset_path):
-        return Response({"error": f"Dataset file not found: {graph.data_file.name}"}, status=400)
-
-    try:
-        data_frame = pd.read_csv(dataset_path)
-    except ConsentRequired:
-        raise
-    except Exception as exc:
-        return Response({"error": f"Failed to read dataset: {exc}"}, status=400)
+    data_frame, _dataset_source, error_response = _read_effective_dataframe(graph)
+    if error_response is not None:
+        return error_response
 
     variable_names = list(graph.variables.values_list("name", flat=True))
     if len(variable_names) < 2:
@@ -607,6 +601,10 @@ def assess_query(request):
     except Variable.DoesNotExist:
         return Response({"error": "Treatment or outcome variable was not found in the graph."}, status=400)
 
+    problem = _roles_problem(treatment_var.name, outcome_var.name)
+    if problem:
+        return Response({"error": problem}, status=400)
+
     data_frame = preprocess_data_frame_for_causal(data_frame)
 
     edges = CausalEdge.objects.filter(graph_id=graph_id)
@@ -628,8 +626,10 @@ def assess_query(request):
             "minimal_adjustment_sets": [],
             "iv_candidates": [],
             "frontdoor_variables": [],
-            "overlap_ok": False,
-            "overlap_warnings": ["The graph contains a directed cycle and must be acyclic."],
+            "overlap_ok": None,
+            "overlap_status": "not_assessed",
+            "overlap_warnings": [],
+            "overlap_note": "Not assessed: the graph contains a directed cycle and must be acyclic.",
             "badge": "reject",
             "reasons": ["Identification failed because the graph is not a DAG."],
             "dag_valid": False,
@@ -673,8 +673,10 @@ def assess_query(request):
             "minimal_adjustment_sets": [],
             "iv_candidates": [],
             "frontdoor_variables": [],
-            "overlap_ok": False,
-            "overlap_warnings": ["Causal effect is not identifiable from current graph."],
+            "overlap_ok": None,
+            "overlap_status": "not_assessed",
+            "overlap_warnings": [],
+            "overlap_note": "Not assessed: the causal effect is not identifiable from the current graph.",
             "badge": "reject",
             "reasons": ["Identification failed."],
             "dag_valid": True,
@@ -700,19 +702,17 @@ def assess_query(request):
             data_frame,
         )
 
-        overlap_warnings = []
-        overlap_ok = True
-        treatment_series = pd.to_numeric(data_frame[treatment_var.name], errors="coerce").dropna()
-        if not treatment_series.empty:
-            min_value = float(treatment_series.min())
-            max_value = float(treatment_series.max())
-            if min_value == max_value:
-                overlap_ok = False
-                overlap_warnings.append("Treatment has no variation; overlap assumption likely fails.")
+        overlap = assess_overlap(data_frame, treatment_var.name, adjustment_set)
 
-        if not overlap_ok:
+        if not nx.has_path(directed_graph, treatment_var.name, outcome_var.name):
             badge = "reject"
-            reasons = ["Overlap check failed."]
+            reasons = [
+                f"The graph has no directed path from {treatment_var.name} to {outcome_var.name}. It states that "
+                "there is no effect, so an estimate of zero comes from the graph and not from the data."
+            ]
+        elif overlap["status"] == "none":
+            badge = "reject"
+            reasons = ["Overlap check failed.", *overlap["warnings"]]
         elif not admissibility_summary["adjustment_valid"]:
             badge = "caution"
             reasons = [
@@ -723,6 +723,12 @@ def assess_query(request):
                     else "a non-causal path between treatment and outcome stays open."
                 )
             ]
+        elif overlap["status"] == "warning":
+            badge = "caution"
+            reasons = ["The effect is identified under the graph, but overlap is weak.", *overlap["warnings"]]
+        elif overlap["status"] == "not_assessed":
+            badge = "caution"
+            reasons = ["The effect is identified under the graph. Overlap was not assessed.", overlap["note"]]
         elif method_name and (adjustment_set or iv_candidates or frontdoor_variables):
             badge = "trust"
             reasons = ["Identification and admissibility checks passed."]
@@ -741,8 +747,11 @@ def assess_query(request):
             "minimal_adjustment_sets": admissibility_summary["minimal_adjustment_sets"],
             "iv_candidates": iv_candidates,
             "frontdoor_variables": frontdoor_variables,
-            "overlap_ok": overlap_ok,
-            "overlap_warnings": overlap_warnings,
+            # Null where overlap was not assessed, which is not the same as no problem found.
+            "overlap_ok": {"ok": True, "not_assessed": None}.get(overlap["status"], False),
+            "overlap_status": overlap["status"],
+            "overlap_warnings": overlap["warnings"],
+            "overlap_note": overlap["note"],
             "badge": badge,
             "reasons": reasons,
             "dag_valid": admissibility_summary["dag_valid"],
@@ -778,9 +787,19 @@ def _load_graph_dataset_and_nodes(graph_id: int):
         return None, None, None, Response({"error": "No causal graph found for the given graph_id."}, status=404)
 
     edge_list = [(edge.source.name, edge.target.name) for edge in edges]
-    dot_graph, _, node_names = build_dot_graph(edge_list)
+    dot_graph, directed_graph, node_names = build_dot_graph(edge_list)
     # The frame as loaded goes along so callers can report how text columns were coded.
-    return graph, data_frame, (dot_graph, node_names, raw_data_frame), None
+    return graph, data_frame, (dot_graph, directed_graph, node_names, raw_data_frame), None
+
+
+def _query_error(directed_graph, node_names, treatment_name, outcome_name):
+    """The reason an effect of one variable on the other cannot be estimated, or None."""
+    message = _roles_problem(treatment_name, outcome_name)
+    if not message and not {treatment_name, outcome_name} <= set(node_names):
+        message = "Treatment or outcome is not a node in the causal graph."
+    if not message and not nx.is_directed_acyclic_graph(directed_graph):
+        message = CYCLE_MESSAGE
+    return Response({"error": message}, status=400) if message else None
 
 
 @api_view(["POST"])
@@ -797,7 +816,7 @@ def robustness_dashboard(request):
     graph, data_frame, graph_data, error_response = _load_graph_dataset_and_nodes(graph_id)
     if error_response is not None:
         return error_response
-    dot_graph, node_names, raw_data_frame = graph_data
+    dot_graph, directed_graph, node_names, raw_data_frame = graph_data
 
     try:
         treatment_var = Variable.objects.get(id=treatment_id, graph=graph)
@@ -805,8 +824,9 @@ def robustness_dashboard(request):
     except Variable.DoesNotExist:
         return Response({"error": "Treatment or outcome variable was not found in the graph."}, status=400)
 
-    if treatment_var.name not in node_names or outcome_var.name not in node_names:
-        return Response({"error": "Treatment or outcome is not a node in the causal graph."}, status=400)
+    error_response = _query_error(directed_graph, node_names, treatment_var.name, outcome_var.name)
+    if error_response is not None:
+        return error_response
 
     try:
         model = get_causal_model_class()(
@@ -857,6 +877,9 @@ def robustness_dashboard(request):
             model,
             identified_estimand,
             baseline_estimate,
+            data_frame=data_frame,
+            treatment_name=treatment_var.name,
+            outcome_name=outcome_var.name,
         )
     else:
         refutations = {
@@ -889,6 +912,7 @@ def robustness_dashboard(request):
         "robustness_value": sweep["robustness_value"],
         "t_value": sweep["t_value"],
     }
+    judge_refutations(refutations, baseline_value, sweep["standard_error"], sweep["unit_standard_error"])
 
     diagnostics, sensitivity_points, robustness_score = summarize_robustness(
         estimator_comparison,
@@ -896,6 +920,7 @@ def robustness_dashboard(request):
         sensitivity,
         baseline_value,
         sensitivity_points=sweep["points"],
+        standard_error=sweep["standard_error"],
     )
 
     response_payload = {
@@ -908,7 +933,7 @@ def robustness_dashboard(request):
         "sensitivity_points": sensitivity_points,
         "robustness_score": robustness_score,
         "variable_coding": variable_coding_notes(
-            raw_data_frame, data_frame, treatment_var.name, outcome_var.name
+            raw_data_frame, data_frame, treatment_var.name, outcome_var.name, other_names=list(node_names)
         ),
     }
     response_serializer = RobustnessDashboardResponseSerializer(data=response_payload)
@@ -980,7 +1005,7 @@ def what_if_analysis(request):
     graph, data_frame, graph_data, error_response = _load_graph_dataset_and_nodes(graph_id)
     if error_response is not None:
         return error_response
-    dot_graph, node_names, _raw_data_frame = graph_data
+    dot_graph, directed_graph, node_names, _raw_data_frame = graph_data
 
     try:
         treatment_var = Variable.objects.get(id=treatment_id, graph=graph)
@@ -988,10 +1013,12 @@ def what_if_analysis(request):
     except Variable.DoesNotExist:
         return Response({"error": "Treatment or outcome variable was not found in the graph."}, status=400)
 
-    if treatment_var.name not in node_names or outcome_var.name not in node_names:
-        return Response({"error": "Treatment or outcome is not a node in the causal graph."}, status=400)
+    error_response = _query_error(directed_graph, node_names, treatment_var.name, outcome_var.name)
+    if error_response is not None:
+        return error_response
 
     estimated_ate = None
+    problem = ""
     try:
         model = get_causal_model_class()(
             data=data_frame,
@@ -1007,8 +1034,9 @@ def what_if_analysis(request):
                 value = getattr(estimate, "value", None)
                 if value is not None:
                     estimated_ate = float(value)
-    except Exception:
-        estimated_ate = None
+    except Exception as exc:
+        logger.exception("What-if estimation failed")
+        problem = str(exc)
 
     response_payload = compute_simple_counterfactual(
         data_frame=data_frame,
@@ -1017,6 +1045,8 @@ def what_if_analysis(request):
         estimated_ate=estimated_ate,
         treatment_value=float(treatment_value),
     )
+    if problem:
+        response_payload["note"] = f"The effect could not be estimated: {problem}"
     response_serializer = WhatIfResponseSerializer(data=response_payload)
     response_serializer.is_valid(raise_exception=True)
     return Response(response_serializer.data, status=200)
@@ -1147,53 +1177,60 @@ def agent_apply_cleaning(request):
     columns_after = [str(name) for name in cleaned_frame.columns]
     dropped_columns = [name for name in columns_before if name not in columns_after]
 
+    # Everything that can fail happens before the old cleaned copy is given up, and an error undoes
+    # all of it. A step that is reported as failed must not have been applied: log-transforming a
+    # column again on the second attempt gives the logarithm of a logarithm.
+    previous_name = graph.cleaned_file.name if graph.cleaned_file else ""
+    storage = graph.cleaned_file.storage
+    stored_name = ""
     try:
-        from django.core.files.base import ContentFile
-
         csv_bytes = cleaned_frame.to_csv(index=False).encode("utf-8")
-        cleaned_name = f"graph_{graph.id}_cleaned.csv"
-        if graph.cleaned_file:
-            graph.cleaned_file.delete(save=False)
-        graph.cleaned_file.save(cleaned_name, ContentFile(csv_bytes), save=False)
-        graph.cleaning_plan = list(graph.cleaning_plan or []) + applied_steps
-        graph.save(update_fields=["cleaned_file", "cleaning_plan"])
+        preview = json_ready(cleaned_frame.head(3).to_dict(orient="records"))
+        with transaction.atomic():
+            graph.cleaned_file.save(f"graph_{graph.id}_cleaned.csv", ContentFile(csv_bytes), save=False)
+            stored_name = graph.cleaned_file.name
+            graph.cleaning_plan = list(graph.cleaning_plan or []) + applied_steps
+            if dropped_columns:
+                graph.variables.filter(name__in=dropped_columns).delete()
+                graph.node_positions = {
+                    name: position for name, position in (graph.node_positions or {}).items()
+                    if name not in dropped_columns
+                }
+            graph.save(update_fields=["cleaned_file", "cleaning_plan", "node_positions"])
+            response_serializer = AgentApplyCleaningResponseSerializer(
+                data={
+                    "graph_id": graph.id,
+                    "cleaned_file": stored_name,
+                    "applied_steps": applied_steps,
+                    "row_count_before": row_count_before,
+                    "row_count_after": int(len(cleaned_frame.index)),
+                    "column_count_before": column_count_before,
+                    "column_count_after": int(len(cleaned_frame.columns)),
+                    "dropped_columns": dropped_columns,
+                    "variables": [
+                        {"id": variable.id, "name": variable.name}
+                        for variable in graph.variables.order_by("id")
+                    ],
+                    "preview": preview,
+                }
+            )
+            response_serializer.is_valid(raise_exception=True)
+            response_data = response_serializer.data
     except ConsentRequired:
         raise
     except Exception as exc:
         logger.exception("Failed to persist cleaned dataset")
+        if stored_name:
+            storage.delete(stored_name)
         return Response({"error": f"Failed to persist cleaned dataset: {exc}"}, status=400)
 
-    if dropped_columns:
-        with transaction.atomic():
-            graph.variables.filter(name__in=dropped_columns).delete()
-            node_positions = dict(graph.node_positions or {})
-            for name in dropped_columns:
-                node_positions.pop(name, None)
-            graph.node_positions = node_positions
-            graph.save(update_fields=["node_positions"])
-
-    variables = [
-        {"id": variable.id, "name": variable.name}
-        for variable in graph.variables.order_by("id")
-    ]
-    preview = cleaned_frame.head(3).to_dict(orient="records")
-
-    response_serializer = AgentApplyCleaningResponseSerializer(
-        data={
-            "graph_id": graph.id,
-            "cleaned_file": graph.cleaned_file.name,
-            "applied_steps": applied_steps,
-            "row_count_before": row_count_before,
-            "row_count_after": int(len(cleaned_frame.index)),
-            "column_count_before": column_count_before,
-            "column_count_after": int(len(cleaned_frame.columns)),
-            "dropped_columns": dropped_columns,
-            "variables": variables,
-            "preview": preview,
-        }
-    )
-    response_serializer.is_valid(raise_exception=True)
-    return Response(response_serializer.data, status=200)
+    if previous_name and previous_name != stored_name:
+        try:
+            storage.delete(previous_name)
+        except OSError:
+            # Tracked as a file of this session, so it goes with the session at the latest.
+            logger.warning("Could not delete the previous cleaned copy %s", previous_name)
+    return Response(response_data, status=200)
 
 
 @api_view(["POST"])
@@ -1310,6 +1347,10 @@ def agent_estimate_plan(request):
     if not edges.exists():
         return Response({"error": "No causal graph found for the given graph_id."}, status=404)
 
+    problem = _roles_problem(treatment_var.name, outcome_var.name)
+    if problem:
+        return Response({"error": problem}, status=400)
+
     edge_list = [(edge.source.name, edge.target.name) for edge in edges]
     processed = preprocess_data_frame_for_causal(data_frame)
 
@@ -1372,6 +1413,10 @@ def agent_compare_models(request):
         return Response({"error": "No causal graph found for the given graph_id."}, status=404)
 
     edge_list = [(edge.source.name, edge.target.name) for edge in edges]
+    _dot_graph, directed_graph, node_names = build_dot_graph(edge_list)
+    error_response = _query_error(directed_graph, node_names, treatment_var.name, outcome_var.name)
+    if error_response is not None:
+        return error_response
     processed = preprocess_data_frame_for_causal(data_frame)
 
     try:

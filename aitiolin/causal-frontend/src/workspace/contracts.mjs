@@ -26,6 +26,9 @@ export function sweepGeometry(points = []) {
 }
 
 export function evidenceStatus(value) {
+  // Whether a refuter found what it should. That it ran ("ok") says nothing about the estimate.
+  if (value?.passed === true) return "No contradiction found by this check"
+  if (value?.passed === false) return "Potential contradiction — inspect details"
   const status = String(value?.status || "not_run").toLowerCase()
   if (value?.error || ["error", "failed_to_run"].includes(status)) return "Error / unavailable"
   if (["passed", "pass", "stable"].includes(status)) return "No contradiction found by this check"

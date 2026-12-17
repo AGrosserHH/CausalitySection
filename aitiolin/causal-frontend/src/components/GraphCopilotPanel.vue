@@ -78,6 +78,9 @@ defineProps({
 defineEmits(["accept-edge", "accept-edge-locked", "accept-recommended", "accept-all", "clear"])
 
 function formatPercent(value) {
+  if (value === null || value === undefined) {
+    return "n/a"
+  }
   const parsed = Number(value)
   if (!Number.isFinite(parsed)) {
     return "n/a"
@@ -86,6 +89,9 @@ function formatPercent(value) {
 }
 
 function formatScore(value) {
+  if (value === null || value === undefined) {
+    return "n/a"
+  }
   const parsed = Number(value)
   if (!Number.isFinite(parsed)) {
     return "n/a"

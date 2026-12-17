@@ -34,6 +34,8 @@
         :selected-method="selectedMethod"
         :estimation="estimationOutcome"
         :comparison="agentComparisonResult"
+        :estimation-outdated="outdated.estimation"
+        :comparison-outdated="outdated.comparison"
         :busy="agentBusy"
         :busy-label="agentBusyLabel"
         @run-profile="runAgentProfile"
@@ -159,6 +161,7 @@
 
       <div id="inference-result-anchor">
         <InferenceResult
+          :outdated="outdated.inference"
           :inference-result="inferenceResult"
           :causal-graph-image-url="causalGraphImageUrl"
           :inference-response="inferenceResponse"
@@ -176,6 +179,7 @@
 
       <details class="flow-details">
         <summary>Robustness dashboard</summary>
+        <OutdatedNote v-if="robustnessResult && !robustnessRunning" :text="outdated.robustness" />
         <RobustnessDashboard
           :result="robustnessResult"
           :comparison="agentComparisonResult"
@@ -210,6 +214,7 @@
           <div class="triple-grid">
             <article v-if="whatIfResult" class="assessment-card">
               <h4>What-if result</h4>
+              <OutdatedNote :text="outdated.whatIf" />
               <p><strong>Baseline outcome mean:</strong> {{ whatIfResult.baseline_outcome_mean }}</p>
               <p><strong>Baseline treatment mean:</strong> {{ whatIfResult.baseline_treatment_mean }}</p>
               <p><strong>Estimated ATE:</strong> {{ whatIfResult.estimated_ate ?? 'n/a' }}</p>
@@ -219,15 +224,19 @@
 
             <article v-if="rootCauseResult" class="assessment-card">
               <h4>Anomaly attribution</h4>
+              <OutdatedNote :text="outdated.rootCause" />
+              <p class="root-cause-note">{{ rootCauseResult.anomaly_attribution?.[0]?.details }}</p>
               <ul class="compact-list">
-                <li v-for="item in rootCauseResult.anomaly_attribution || []" :key="`an-${item.variable}`">{{ item.variable }} | {{ item.score }}</li>
+                <li v-for="item in rootCauseResult.anomaly_attribution || []" :key="`an-${item.variable}`">{{ item.variable }} | {{ Number(item.score).toFixed(3) }}</li>
               </ul>
             </article>
 
             <article v-if="rootCauseResult" class="assessment-card">
-              <h4>Distribution-change attribution</h4>
+              <h4>Change between the halves of the file</h4>
+              <OutdatedNote :text="outdated.rootCause" />
+              <p class="root-cause-note">{{ rootCauseResult.distribution_change_attribution?.[0]?.details }}</p>
               <ul class="compact-list">
-                <li v-for="item in rootCauseResult.distribution_change_attribution || []" :key="`dc-${item.variable}`">{{ item.variable }} | {{ item.score }}</li>
+                <li v-for="item in rootCauseResult.distribution_change_attribution || []" :key="`dc-${item.variable}`">{{ item.variable }} | {{ Number(item.score).toFixed(3) }}</li>
               </ul>
             </article>
           </div>
@@ -236,6 +245,7 @@
 
       <details class="flow-details">
         <summary>Time-series mode</summary>
+        <OutdatedNote v-if="timeSeriesResult" :text="outdated.timeSeries" />
         <TimeSeriesPanel
           :result="timeSeriesResult"
           :time-column="timeSeriesConfig.timeColumn"
@@ -281,10 +291,12 @@ import GraphControls from "./components/GraphControls.vue"
 import GraphCopilotPanel from "./components/GraphCopilotPanel.vue"
 import IdentificationPanel from "./components/IdentificationPanel.vue"
 import InferenceResult from "./components/InferenceResult.vue"
+import OutdatedNote from "./components/OutdatedNote.vue"
 import RobustnessDashboard from "./components/RobustnessDashboard.vue"
 import TimeSeriesPanel from "./components/TimeSeriesPanel.vue"
 import { createGraphStateSignature } from "./composables/useGraphCanvas"
 import { useCausalApi } from "./composables/useCausalApi"
+import { edgeStructure, outdatedText } from "./workspace/freshness"
 
 const {
   uploadCsv,
@@ -355,6 +367,50 @@ let programmaticCanvasAdd = false
 const lastPersistedGraph = ref({ graphId: null, signature: "" })
 const graphCanvasState = ref({ nodeCount: 0, edgeCount: 0, canUndo: false, canRedo: false })
 const selectedGraphElement = ref(null)
+
+// Which version of the data the analyses use: the cleaned copy, or "" for the upload.
+const dataVersion = ref("")
+const resultInputs = ref({})
+
+// The edges the user is working on. A time-series preview only borrows the canvas.
+const modelEdges = computed(() => {
+  void graphRevision.value
+  return edgeStructure((timeSeriesPreviewSnapshot.value || graphCanvasRef.value?.serializeGraph())?.edges || [])
+})
+
+function currentInputs() {
+  return {
+    data: `${graphId.value}:${dataVersion.value}`,
+    graph: modelEdges.value,
+    treatment: String(selectedTreatment.value || ""),
+    outcome: String(selectedOutcome.value || ""),
+    interventionValue: String(whatIfTreatmentValue.value),
+    settings: JSON.stringify(timeSeriesConfig.value),
+  }
+}
+
+// What the next request is about. Taken before it is sent, with the graph the server has: an
+// edge drawn while the answer is on its way is not part of that answer.
+function requestInputs(...names) {
+  return pickInputs({ ...currentInputs(), graph: lastPersistedGraph.value.edges ?? modelEdges.value }, names)
+}
+
+function pickInputs(inputs, names) {
+  return Object.fromEntries(names.map((name) => [name, inputs[name]]))
+}
+
+function rememberInputs(result, inputs) {
+  resultInputs.value = { ...resultInputs.value, [result]: inputs }
+}
+
+const outdated = computed(() => {
+  const current = currentInputs()
+  return Object.fromEntries(
+    ["inference", "estimation", "robustness", "comparison", "whatIf", "rootCause", "timeSeries"].map((name) => [
+      name, outdatedText(resultInputs.value[name], current),
+    ]),
+  )
+})
 
 let assessmentTimerId = null
 let assessmentRequestToken = 0
@@ -550,15 +606,29 @@ function handleGraphSelection(payload) {
   selectedGraphElement.value = payload
 }
 
-async function refreshGraphDetails() {
+function canvasSignature() {
+  return createGraphStateSignature({ nodes: getCanvasNodes(), edges: getCanvasEdges() })
+}
+
+// With the signature of the graph that was saved, the canvas is only redrawn while it still shows
+// that graph. The answer describes the saved graph, and drawing it over a canvas that was edited
+// in the meantime used to delete the edit, on the canvas and with the next save on the server.
+async function refreshGraphDetails(savedSignature = null) {
   if (!graphId.value || !graphCanvasRef.value) {
     return
   }
 
-  const details = await fetchGraphDetails(graphId.value)
+  const requestedGraphId = graphId.value
+  const details = await fetchGraphDetails(requestedGraphId)
+  if (graphId.value !== requestedGraphId || !graphCanvasRef.value) {
+    return
+  }
   const detailNodes = Array.isArray(details?.nodes) ? details.nodes : []
   const detailEdges = Array.isArray(details?.edges) ? details.edges : []
-  graphCanvasRef.value.syncGraph({ nodes: detailNodes, edges: detailEdges })
+  const previewing = Boolean(timeSeriesPreviewSnapshot.value)
+  if (savedSignature === null || (!previewing && canvasSignature() === savedSignature)) {
+    graphCanvasRef.value.syncGraph({ nodes: detailNodes, edges: detailEdges })
+  }
 
   edgeEvidenceList.value = detailEdges.map((edge) => ({
     key: `${edge.source}:${edge.target}`,
@@ -602,6 +672,7 @@ function restoreTimeSeriesPreview(showStatus = true) {
 }
 
 let persistInFlight = null
+const MAX_FOLLOW_UP_SAVES = 3
 
 async function persistGraphEdges(showSuccessStatus = false) {
   // Serialize saves: overlapping debounced refreshers must not race each other
@@ -609,12 +680,25 @@ async function persistGraphEdges(showSuccessStatus = false) {
   while (persistInFlight) {
     await persistInFlight.catch(() => {})
   }
-  persistInFlight = persistGraphEdgesInner(showSuccessStatus)
+  persistInFlight = persistUntilCurrent(showSuccessStatus)
   try {
     return await persistInFlight
   } finally {
     persistInFlight = null
   }
+}
+
+async function persistUntilCurrent(showSuccessStatus) {
+  let saved = await persistGraphEdgesInner(showSuccessStatus)
+  // An edit made while the save was running is not on the server yet, and whoever called this
+  // is about to analyse the graph there. Save again, but do not chase a drag forever.
+  for (let round = 0; saved && round < MAX_FOLLOW_UP_SAVES; round += 1) {
+    if (timeSeriesPreviewSnapshot.value || !hasCanvasEdges() || canvasSignature() === lastPersistedGraph.value.signature) {
+      break
+    }
+    saved = await persistGraphEdgesInner(showSuccessStatus)
+  }
+  return saved
 }
 
 async function persistGraphEdgesInner(showSuccessStatus = false) {
@@ -642,9 +726,10 @@ async function persistGraphEdgesInner(showSuccessStatus = false) {
     return true
   }
 
+  const requestedGraphId = graphId.value
   try {
     const responseData = await saveGraphApi({
-      graph_id: graphId.value,
+      graph_id: requestedGraphId,
       name: "UserGraph",
       nodes: nodes.map((node) => ({
         id: node.variableId,
@@ -653,12 +738,17 @@ async function persistGraphEdgesInner(showSuccessStatus = false) {
       })),
       edges,
     })
+    if (graphId.value !== requestedGraphId) {
+      // Another dataset was opened while this one was being saved.
+      return false
+    }
     graphId.value = responseData.graph_id
     lastPersistedGraph.value = {
       graphId: responseData.graph_id,
       signature,
+      edges: edgeStructure(edges),
     }
-    await refreshGraphDetails()
+    await refreshGraphDetails(signature)
     if (showSuccessStatus) {
       setStatus(`Graph saved with ID ${graphId.value}.`)
     }
@@ -677,7 +767,7 @@ async function resetGraphCanvas() {
   lastCanvasEdgeKeys = new Set()
   graphCanvasRef.value?.resetGraph()
   deletedVariableNames.value = new Set()
-  lastPersistedGraph.value = { graphId: graphId.value, signature: "" }
+  lastPersistedGraph.value = { ...lastPersistedGraph.value, graphId: graphId.value, signature: "" }
   selectedGraphElement.value = null
 }
 
@@ -696,6 +786,8 @@ async function handleFileUpload(file) {
     graphId.value = responseData.graph_id
     variables.value = responseData.variables
     datasetName.value = responseData.graph_name || file.name
+    dataVersion.value = ""
+    resultInputs.value = {}
     datasetPreviewRows.value = Array.isArray(responseData.preview) ? responseData.preview : []
     selectedTreatment.value = ""
     selectedOutcome.value = ""
@@ -739,6 +831,7 @@ async function loadWorkspaceSample(data) {
   agentProfile.value = null
   agentCleaningPlan.value = null
   agentCleaningResult.value = null
+  dataVersion.value = ""
   lastPersistedGraph.value = { graphId: data.graph_id, signature: "" }
   await nextTick()
   programmaticCanvasAdd = true
@@ -776,21 +869,6 @@ async function resetAnalysisWorkspace() {
   setStatus("Workspace reset. Dataset remains loaded; rebuild the graph to continue.")
 }
 
-function buildFallbackCopilotSummary(edges) {
-  return {
-    edge_count: edges.length,
-    accept_count: edges.length,
-    review_count: 0,
-    mean_confidence: 0.6,
-    status_counts: {
-      supported: edges.length,
-      weak: 0,
-      conflict: 0,
-      rejected: 0,
-    },
-  }
-}
-
 async function suggestGraphEdges() {
   if (variables.value.length < 2) {
     setStatus("Upload a dataset with at least two variables before using the copilot.", "error")
@@ -818,17 +896,15 @@ async function suggestGraphEdges() {
         max_edges: 10,
         context: "Suggest plausible causal relationships for the current dataset variables.",
       })
-      responseData = {
-        edges: (suggested.edges || []).map((edge) => ({
-          ...edge,
-          verification_status: "weak",
-          confidence: 0.6,
-          recommended_action: "review",
-          verifier_breakdown: [],
-          evidence: [],
-        })),
-        summary: buildFallbackCopilotSummary(suggested.edges || []),
-      }
+      const edges = (suggested.edges || []).map((edge) => ({
+        ...edge,
+        verification_status: "weak",
+        confidence: 0.6,
+        recommended_action: "review",
+        verifier_breakdown: [],
+        evidence: [],
+      }))
+      responseData = { edges, summary: summarizeVerifiedEdges(edges) }
     }
 
     copilotDraft.value = responseData
@@ -857,7 +933,7 @@ function applyCopilotEdges(edges, lockAccepted = false) {
   if (shouldRelayout && nodeAddedCount > 1) {
     relayoutGraph()
   }
-  lastPersistedGraph.value = { graphId: graphId.value, signature: "" }
+  lastPersistedGraph.value = { ...lastPersistedGraph.value, graphId: graphId.value, signature: "" }
   setStatus(`Applied ${preparedEdges.length} copilot edge suggestion(s).`)
   if (addedCount === 0) {
     setStatus("Copilot suggestions were applied as status updates to existing edges.")
@@ -871,7 +947,7 @@ function removeCopilotIndexes(indexes) {
     ? {
         ...copilotDraft.value,
         edges: nextEdges,
-        summary: buildFallbackCopilotSummary(nextEdges),
+        summary: summarizeVerifiedEdges(nextEdges),
       }
     : null
 }
@@ -980,6 +1056,23 @@ async function runAgentSuggestCleaning() {
   })
 }
 
+// Takes the dropped variables off the canvas. Loading the saved graph instead would also undo
+// every edit that has not been saved yet.
+function removeVariablesFromCanvas(names) {
+  if (timeSeriesPreviewSnapshot.value) {
+    restoreTimeSeriesPreview(false)
+  }
+  const dropped = new Set(names)
+  const { nodes = [], edges = [] } = graphCanvasRef.value?.serializeGraph() || {}
+  if (!nodes.some((node) => dropped.has(node.variableName))) {
+    return
+  }
+  graphCanvasRef.value.syncGraph({
+    nodes: nodes.filter((node) => !dropped.has(node.variableName)),
+    edges: edges.filter((edge) => !dropped.has(edge.source) && !dropped.has(edge.target)),
+  })
+}
+
 async function runAgentApplyCleaning(steps) {
   if (!Array.isArray(steps) || !steps.length) {
     setStatus("Select at least one cleaning step to apply.", "error")
@@ -990,13 +1083,14 @@ async function runAgentApplyCleaning(steps) {
       const responseData = await agentApplyCleaning({ graph_id: graphId.value, steps })
       agentCleaningResult.value = responseData
       agentCleaningPlan.value = null
+      dataVersion.value = responseData.cleaned_file || ""
       variables.value = responseData.variables || variables.value
       datasetPreviewRows.value = Array.isArray(responseData.preview)
         ? responseData.preview
         : datasetPreviewRows.value
       if (responseData.dropped_columns?.length) {
-        await refreshGraphDetails()
-        lastPersistedGraph.value = { graphId: graphId.value, signature: "" }
+        removeVariablesFromCanvas(responseData.dropped_columns)
+        lastPersistedGraph.value = { ...lastPersistedGraph.value, graphId: graphId.value, signature: "" }
       }
       agentProfile.value = await agentProfileData(graphId.value)
       setStatus(
@@ -1035,7 +1129,7 @@ function applyAgentModelToCanvas(suggestion) {
   if (shouldRelayout && nodeAddedCount > 1) {
     relayoutGraph()
   }
-  lastPersistedGraph.value = { graphId: graphId.value, signature: "" }
+  lastPersistedGraph.value = { ...lastPersistedGraph.value, graphId: graphId.value, signature: "" }
   return preparedEdges.length
 }
 
@@ -1080,7 +1174,7 @@ async function adoptAgentModel() {
 
   copilotDraft.value = {
     edges: suggestion.edges,
-    summary: suggestion.summary || buildFallbackCopilotSummary(suggestion.edges),
+    summary: suggestion.summary || summarizeVerifiedEdges(suggestion.edges),
   }
 
   const treatment = suggestion.treatment_candidates?.[0]
@@ -1193,7 +1287,7 @@ function assessmentKey() {
     selectedTreatment.value,
     selectedOutcome.value,
     lastPersistedGraph.value.signature,
-    agentCleaningResult.value?.cleaned_file || "",
+    dataVersion.value,
     workspaceState.seed,
   ].join("|")
 }
@@ -1274,7 +1368,7 @@ function deleteSelectedGraphElements() {
   statusType.value = "success"
   const removedCount = graphCanvasRef.value?.removeSelectedElements() || 0
   if (removedCount > 0) {
-    lastPersistedGraph.value = { graphId: graphId.value, signature: "" }
+    lastPersistedGraph.value = { ...lastPersistedGraph.value, graphId: graphId.value, signature: "" }
     const reconcileWarningShown = Boolean(statusMessage.value) && statusType.value === "error"
     if (!reconcileWarningShown) {
       setStatus(`Removed ${removedCount} selected element(s).`)
@@ -1284,13 +1378,13 @@ function deleteSelectedGraphElements() {
 
 function undoGraphEdit() {
   if (graphCanvasRef.value?.undo()) {
-    lastPersistedGraph.value = { graphId: graphId.value, signature: "" }
+    lastPersistedGraph.value = { ...lastPersistedGraph.value, graphId: graphId.value, signature: "" }
   }
 }
 
 function redoGraphEdit() {
   if (graphCanvasRef.value?.redo()) {
-    lastPersistedGraph.value = { graphId: graphId.value, signature: "" }
+    lastPersistedGraph.value = { ...lastPersistedGraph.value, graphId: graphId.value, signature: "" }
   }
 }
 
@@ -1324,6 +1418,7 @@ async function runRobustness() {
     return
   }
 
+  const inputs = requestInputs("data", "graph", "treatment", "outcome")
   robustnessRunning.value = true
   setStatus("Robustness analysis is running - comparing estimators and applying refuters. This can take a minute.")
   try {
@@ -1332,6 +1427,7 @@ async function runRobustness() {
       treatment: selectedTreatment.value,
       outcome: selectedOutcome.value,
     })
+    rememberInputs("robustness", inputs)
     setStatus("Robustness analysis finished. Review refutations, model comparisons, assumptions and the sensitivity curve.")
   } catch (error) {
     setStatus(getErrorMessage(error, "Failed to run robustness checks."), "error")
@@ -1351,6 +1447,7 @@ async function runWhatIf() {
     return
   }
 
+  const inputs = requestInputs("data", "graph", "treatment", "outcome", "interventionValue")
   try {
     whatIfResult.value = await runWhatIfAnalysis({
       graph_id: graphId.value,
@@ -1358,6 +1455,7 @@ async function runWhatIf() {
       outcome: selectedOutcome.value,
       treatment_value: Number(whatIfTreatmentValue.value),
     })
+    rememberInputs("whatIf", inputs)
     clearStatus()
   } catch (error) {
     setStatus(getErrorMessage(error, "Failed to run what-if analysis."), "error")
@@ -1375,11 +1473,13 @@ async function runRootCause() {
     return
   }
 
+  const inputs = requestInputs("data", "outcome")
   try {
     rootCauseResult.value = await runRootCauseAnalysis({
       graph_id: graphId.value,
       outcome: selectedOutcome.value,
     })
+    rememberInputs("rootCause", inputs)
     clearStatus()
   } catch (error) {
     setStatus(getErrorMessage(error, "Failed to run root-cause analysis."), "error")
@@ -1401,6 +1501,7 @@ async function runTimeSeries() {
     return
   }
 
+  const inputs = requestInputs("data", "graph", "settings")
   try {
     timeSeriesResult.value = await runTimeSeriesAnalysis({
       graph_id: graphId.value,
@@ -1409,6 +1510,7 @@ async function runTimeSeries() {
       window_count: normalizePositiveInteger(timeSeriesConfig.value.windowCount, 4),
       max_lag: normalizePositiveInteger(timeSeriesConfig.value.maxLag, 3),
     })
+    rememberInputs("timeSeries", inputs)
     setStatus("Time-series diagnostics completed. Preview a rolling window to inspect the dynamic graph.")
   } catch (error) {
     setStatus(getErrorMessage(error, "Failed to run time-series analysis."), "error")
@@ -1422,7 +1524,14 @@ function previewTimeSeriesWindow(index) {
   }
 
   if (!timeSeriesPreviewSnapshot.value) {
-    timeSeriesPreviewSnapshot.value = graphCanvasRef.value.serializeGraph()
+    // The canvas hands out its graph without the status of the edges. Restored like that, every
+    // edge lost its label until the next save.
+    const status = new Map(edgeEvidenceList.value.map((edge) => [edge.key, edge.status === "unknown" ? "" : edge.status]))
+    const graph = graphCanvasRef.value.serializeGraph()
+    timeSeriesPreviewSnapshot.value = {
+      ...graph,
+      edges: graph.edges.map((edge) => ({ ...edge, status: status.get(`${edge.source}:${edge.target}`) || "" })),
+    }
   }
 
   const previewNodes = (timeSeriesPreviewSnapshot.value?.nodes || getCanvasNodes()).map((node) => ({
@@ -1433,13 +1542,13 @@ function previewTimeSeriesWindow(index) {
   const previewEdges = (windowData.edges || []).map((edge) => {
     // A window without enough observations says nothing about the edge: draw it
     // without a status instead of as rejected, and attach no evidence.
-    const measured = edge.status !== "insufficient_evidence"
+    const measured = !["insufficient_evidence", "not_assessed"].includes(edge.status)
     return {
       source: edge.source,
       target: edge.target,
       directed: true,
       manual_lock: false,
-      status: measured ? edge.status : "",
+      status: measured ? edge.status.replaceAll("_", " ") : "",
       evidence: measured
         ? [
             {
@@ -1507,18 +1616,18 @@ function exportRobustness(format) {
     rows.push({
       section: "estimator_comparison",
       key: item.method_name,
-      status: item.error ? "error" : "ok",
+      status: item.status || (item.error ? "error" : "ok"),
       value: item.estimated_effect ?? "",
-      details: item.error || "",
+      details: item.error || item.note || "",
     })
   }
   for (const [key, value] of Object.entries(robustnessResult.value.refutations || {})) {
     rows.push({
       section: "refutation",
       key,
-      status: value?.status || "",
-      value: value?.delta ?? "",
-      details: value?.summary || "",
+      status: value?.passed === true ? "passed" : value?.passed === false ? "failed" : value?.status || "",
+      value: value?.estimated_effect ?? "",
+      details: value?.verdict || value?.summary || "",
     })
   }
   for (const [key, value] of Object.entries(robustnessResult.value.sensitivity || {})) {
@@ -1526,7 +1635,7 @@ function exportRobustness(format) {
       section: "sensitivity",
       key,
       status: value?.status || "",
-      value: value?.delta ?? "",
+      value: value?.robustness_value ?? value?.delta ?? "",
       details: value?.summary || "",
     })
   }
@@ -1613,7 +1722,11 @@ async function runAgentCompareModels() {
       if (selectedMethod.value) {
         payload.method_name = selectedMethod.value
       }
+      const inputs = {
+        ...requestInputs("data", "graph", "treatment", "outcome"), treatment: String(treatmentId), outcome: String(outcomeId),
+      }
       agentComparisonResult.value = await agentCompareModels(payload)
+      rememberInputs("comparison", inputs)
       const verdict = agentComparisonResult.value?.stability?.verdict || "unknown"
       const verdictText = {
         stable: "the estimate is stable across the competing graph structures",
@@ -1654,6 +1767,8 @@ async function runAgentEstimation() {
 
 function blockEstimation(reason, hints = []) {
   estimationOutcome.value = { status: "blocked", reason, hints }
+  // Often blocked before anything was saved, so this is about the canvas as it is.
+  rememberInputs("estimation", pickInputs(currentInputs(), ["data", "graph", "treatment", "outcome"]))
   setStatus(reason, "error")
 }
 
@@ -1735,7 +1850,10 @@ async function computeInference() {
       console.debug("[inference payload]", payload)
     }
 
+    const inputs = requestInputs("data", "graph", "treatment", "outcome")
     const responseData = await runInference(payload)
+    rememberInputs("inference", inputs)
+    rememberInputs("estimation", inputs)
     inferenceResponse.value = responseData
     inferenceResult.value = responseData.estimated_effect ?? "N/A"
     causalGraphImageUrl.value = responseData.graph_image ?? ""
@@ -1859,6 +1977,11 @@ watch([graphId, selectedTreatment, selectedOutcome, graphRevision], () => {
 
 .flow-details[open] > summary {
   margin-bottom: 10px;
+}
+
+.root-cause-note {
+  font-size: 0.8rem;
+  color: var(--vt-c-text-light-2);
 }
 
 .flow-placeholder {

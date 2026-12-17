@@ -15,6 +15,7 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 
+from .reading import DATE_ORDER_TEXT, READABLE_SHARE, normalized_text, read_dates, read_numbers
 from .services import (
     association_matrix,
     build_dot_graph,
@@ -28,7 +29,16 @@ from .services import (
 
 logger = logging.getLogger("causal")
 
-ID_NAME_PATTERN = re.compile(r"(^id$|_id$|^id_|id$|uuid|guid|^key$|_key$)", re.IGNORECASE)
+# "id" has to stand on its own: customer_id, customer id, customerID, or after a word that names
+# what it identifies (customerid). Any name ending in "id" also matched paid, bid and humid.
+ID_NAME_PATTERN = re.compile(
+    r"(^id$|[_\s.-]id$|^id[_\s.-]|uuid|guid|^key$|_key$"
+    r"|(?:user|customer|client|account|order|product|patient|person|employee|member|student|device|"
+    r"session|transaction|record|row|case|item|household|subject|participant|respondent|passenger|"
+    r"visitor|store|loan|school|company|ticket|invoice)id$)",
+    re.IGNORECASE,
+)
+ID_CAMEL_PATTERN = re.compile(r"[a-z0-9]I[dD]$")
 OUTCOME_NAME_PATTERN = re.compile(
     r"(churn|outcome|target|label|result|converted|default|response|^y$)", re.IGNORECASE
 )
@@ -41,22 +51,24 @@ TRUE_TOKENS = {"true", "t", "yes", "y", "1", "on"}
 FALSE_TOKENS = {"false", "f", "no", "n", "0", "off"}
 BOOLEAN_TOKENS = TRUE_TOKENS | FALSE_TOKENS
 
-MISSING_TEXT_TOKENS = {"", "nan", "none", "null", "na", "n/a"}
-
 # Competing graphs count as giving a "stable" estimate only when their results differ by
 # no more than this share of the largest one. A judgement call, stated in every verdict.
 STABLE_RELATIVE_SPREAD = 0.15
 
 
-def _normalized_text_series(series: pd.Series) -> pd.Series:
-    text = series.astype("string").str.strip()
-    lowered = text.str.lower()
-    return text.mask(lowered.isin(MISSING_TEXT_TOKENS))
+def _looks_like_identifier(name: str, inferred_type: str, values: pd.Series) -> bool:
+    """Whether a column with (almost) only different values is an identifier."""
+    if inferred_type in {"categorical", "text", "mixed"}:
+        return True
+    if not (ID_NAME_PATTERN.search(name) or ID_CAMEL_PATTERN.search(name)):
+        return False
+    # An amount such as 129.95 is a measurement, whatever the column is called.
+    return inferred_type != "numeric" or bool((values.dropna() % 1 == 0).all())
 
 
-def _infer_column_type(series: pd.Series) -> tuple[str, dict[str, float]]:
+def _infer_column_type(series: pd.Series) -> tuple[str, dict[str, Any]]:
     """Return (inferred_type, extra ratios) for a raw column."""
-    extras: dict[str, float] = {}
+    extras: dict[str, Any] = {}
 
     if pd.api.types.is_bool_dtype(series):
         return "boolean", extras
@@ -67,8 +79,7 @@ def _infer_column_type(series: pd.Series) -> tuple[str, dict[str, float]]:
     if pd.api.types.is_datetime64_any_dtype(series):
         return "datetime", extras
 
-    text = _normalized_text_series(series)
-    non_missing = text.dropna()
+    non_missing = normalized_text(series).dropna()
     if non_missing.empty:
         return "empty", extras
 
@@ -76,16 +87,17 @@ def _infer_column_type(series: pd.Series) -> tuple[str, dict[str, float]]:
     if lowered.isin(BOOLEAN_TOKENS).all():
         return "boolean", extras
 
-    numeric_ratio = float(pd.to_numeric(non_missing, errors="coerce").notna().mean())
+    numbers = read_numbers(non_missing)
+    numeric_ratio = numbers.share
     extras["numeric_like_ratio"] = round(numeric_ratio, 4)
     if numeric_ratio >= 0.999:
+        if numbers.style != "plain":
+            extras["number_style"] = numbers.style
         return "numeric", extras
 
-    datetime_ratio = float(
-        pd.to_datetime(non_missing, errors="coerce", utc=True, format="mixed").notna().mean()
-    )
+    datetime_ratio = read_dates(non_missing).share
     extras["datetime_like_ratio"] = round(datetime_ratio, 4)
-    if datetime_ratio >= 0.8:
+    if datetime_ratio >= READABLE_SHARE:
         return "datetime", extras
 
     if numeric_ratio >= 0.5:
@@ -112,7 +124,7 @@ def profile_data_frame(data_frame: pd.DataFrame) -> dict[str, Any]:
         if inferred_type in {"numeric", "boolean", "datetime"} and not pd.api.types.is_object_dtype(series):
             missing_mask = series.isna()
         else:
-            missing_mask = _normalized_text_series(series).isna()
+            missing_mask = normalized_text(series).isna()
 
         missing_count = int(missing_mask.sum())
         missing_ratio = round(missing_count / row_count, 4) if row_count else 0.0
@@ -132,7 +144,22 @@ def profile_data_frame(data_frame: pd.DataFrame) -> dict[str, Any]:
 
         outlier_count = 0
         if inferred_type == "numeric":
-            numeric = pd.to_numeric(non_missing, errors="coerce").dropna()
+            # An infinite value has no place in a mean or a range, and is not valid JSON either.
+            everything = read_numbers(non_missing).values
+            numeric = everything.replace([np.inf, -np.inf], np.nan).dropna()
+            infinite_count = int(np.isinf(everything).sum())
+            if infinite_count:
+                issues.append(
+                    {
+                        "issue_type": "infinite_values",
+                        "column": str(column),
+                        "severity": "warning",
+                        "description": (
+                            f"'{column}' holds {infinite_count} infinite value(s), usually from a division by "
+                            "zero. They count as missing in every analysis."
+                        ),
+                    }
+                )
             if not numeric.empty:
                 column_profile["min"] = float(numeric.min())
                 column_profile["max"] = float(numeric.max())
@@ -172,8 +199,9 @@ def profile_data_frame(data_frame: pd.DataFrame) -> dict[str, Any]:
 
         columns.append(column_profile)
 
-        is_id_like = unique_ratio >= 0.95 and row_count >= 10 and (
-            bool(ID_NAME_PATTERN.search(str(column))) or inferred_type in {"categorical", "text", "mixed"}
+        is_id_like = unique_ratio >= 0.95 and row_count >= 10 and _looks_like_identifier(
+            str(column), inferred_type,
+            read_numbers(non_missing).values if inferred_type == "numeric" else non_missing,
         )
         if is_id_like:
             issues.append(
@@ -230,6 +258,20 @@ def profile_data_frame(data_frame: pd.DataFrame) -> dict[str, Any]:
                 }
             )
 
+        if extras.get("number_style"):
+            written = (
+                "with a decimal comma (1.234,5)" if extras["number_style"] == "decimal_comma"
+                else "with commas as thousands separators (1,234.5)"
+            )
+            issues.append(
+                {
+                    "issue_type": "number_format",
+                    "column": str(column),
+                    "severity": "info",
+                    "description": f"'{column}' holds numbers written {written}; store them as plain numbers.",
+                }
+            )
+
         if inferred_type == "datetime":
             issues.append(
                 {
@@ -276,7 +318,9 @@ def profile_data_frame(data_frame: pd.DataFrame) -> dict[str, Any]:
     numeric_names = [item["name"] for item in columns if item["inferred_type"] == "numeric"]
     if 2 <= len(numeric_names) <= 40 and row_count >= 10:
         try:
-            numeric_frame = data_frame[numeric_names].apply(pd.to_numeric, errors="coerce")
+            numeric_frame = data_frame[numeric_names].apply(
+                lambda values: read_numbers(values).values.replace([np.inf, -np.inf], np.nan)
+            )
             corr = numeric_frame.corr().abs()
             for i, left in enumerate(numeric_names):
                 for right in numeric_names[i + 1:]:
@@ -348,10 +392,10 @@ def suggest_cleaning_plan(profile: dict[str, Any]) -> list[dict[str, Any]]:
                     "warning", "review",
                 )
                 dropped.add(column)
-        elif issue_type == "mixed_numeric_text":
+        elif issue_type in {"mixed_numeric_text", "number_format", "infinite_values"}:
             add_step(
                 "coerce_numeric", column, {"errors": "coerce"},
-                issue.get("description", ""), "warning", "accept",
+                issue.get("description", ""), issue.get("severity", "warning"), "accept",
             )
         elif issue_type == "collinear_pair":
             pair = [part.strip() for part in str(column or "").split("~")]
@@ -393,7 +437,10 @@ def suggest_cleaning_plan(profile: dict[str, Any]) -> list[dict[str, Any]]:
         if name in dropped or not column_profile.get("missing_count"):
             continue
         inferred = column_profile.get("inferred_type")
-        if inferred in {"numeric", "boolean", "mixed", "datetime"}:
+        if inferred == "datetime":
+            # No suggestion: a made-up date would put an observation in a period it was not made in.
+            continue
+        if inferred in {"numeric", "mixed"}:
             add_step(
                 "impute_missing", name, {"strategy": "median"},
                 f"Fill {column_profile['missing_count']} missing value(s) in '{name}' with the median.",
@@ -403,7 +450,7 @@ def suggest_cleaning_plan(profile: dict[str, Any]) -> list[dict[str, Any]]:
             add_step(
                 "impute_missing", name, {"strategy": "mode"},
                 f"Fill {column_profile['missing_count']} missing value(s) in '{name}' with the most frequent value.",
-                "info", "review",
+                "info", "accept" if inferred == "boolean" else "review",
             )
 
     return steps
@@ -449,26 +496,40 @@ def apply_cleaning_plan(
                 if column not in cleaned.columns:
                     detail = f"Column '{column}' not found; skipped."
                 else:
-                    text = _normalized_text_series(cleaned[column])
-                    numeric = pd.to_numeric(text.str.replace(",", "", regex=False), errors="coerce")
-                    new_missing = int(numeric.isna().sum() - text.isna().sum())
-                    cleaned[column] = numeric.astype("float")
+                    numbers = read_numbers(cleaned[column])
+                    numeric = numbers.values.replace([np.inf, -np.inf], np.nan)
+                    new_missing = int(numeric.isna().sum() - (len(numeric) - numbers.observed))
+                    cleaned[column] = numeric
                     detail = (
                         f"Coerced '{column}' to numeric; {max(new_missing, 0)} "
                         "non-numeric value(s) became missing."
+                        + (" Commas were read as decimal commas." if numbers.style == "decimal_comma" else "")
+                        + (" Commas were read as thousands separators." if numbers.style == "thousands_comma" else "")
                     )
             elif step_type == "normalize_datetime":
                 if column not in cleaned.columns:
                     detail = f"Column '{column}' not found; skipped."
                 else:
-                    parsed = pd.to_datetime(cleaned[column], errors="coerce", utc=True, format="mixed")
-                    cleaned[column] = parsed.dt.strftime("%Y-%m-%dT%H:%M:%S")
-                    detail = f"Normalized '{column}' to ISO-8601 timestamps."
+                    dates = read_dates(cleaned[column])
+                    if dates.order == "mixed":
+                        detail = (
+                            f"'{column}' mixes dates with the day first and dates with the month first; "
+                            "skipped, because they cannot be told apart reliably."
+                        )
+                    elif not dates.read:
+                        detail = f"'{column}' holds no readable dates; skipped."
+                    else:
+                        cleaned[column] = dates.values.dt.strftime("%Y-%m-%dT%H:%M:%S")
+                        detail = f"Normalized '{column}' to ISO-8601 timestamps."
+                        if dates.order:
+                            detail += f" Read as {DATE_ORDER_TEXT[dates.order]}."
+                        if dates.observed > dates.read:
+                            detail += f" {dates.observed - dates.read} unreadable value(s) became missing."
             elif step_type == "cap_outliers":
                 if column not in cleaned.columns:
                     detail = f"Column '{column}' not found; skipped."
                 else:
-                    numeric = pd.to_numeric(cleaned[column], errors="coerce")
+                    numeric = read_numbers(cleaned[column]).values
                     q1 = float(numeric.quantile(0.25))
                     q3 = float(numeric.quantile(0.75))
                     iqr = q3 - q1
@@ -485,8 +546,10 @@ def apply_cleaning_plan(
                 if column not in cleaned.columns:
                     detail = f"Column '{column}' not found; skipped."
                 else:
-                    numeric = pd.to_numeric(cleaned[column], errors="coerce")
-                    if (numeric.dropna() <= 0).any():
+                    numeric = read_numbers(cleaned[column]).values
+                    if not numeric.notna().any():
+                        detail = f"'{column}' has no numeric values; log transform skipped."
+                    elif (numeric.dropna() <= 0).any():
                         detail = f"'{column}' has non-positive values; log transform skipped."
                     else:
                         cleaned[column] = np.log(numeric)
@@ -501,7 +564,11 @@ def apply_cleaning_plan(
                     series = cleaned[column]
                     strategy = str(params.get("strategy", "median"))
                     if strategy == "median" or pd.api.types.is_numeric_dtype(series):
-                        numeric = pd.to_numeric(series, errors="coerce")
+                        numeric = read_numbers(series).values
+                        if not numeric.notna().any():
+                            # True and False count as 1 and 0, as in plans recorded before the
+                            # most frequent value was suggested for them.
+                            numeric = pd.to_numeric(series, errors="coerce")
                         if numeric.notna().any():
                             fill_value = float(numeric.median())
                             filled = int(numeric.isna().sum())
@@ -510,7 +577,7 @@ def apply_cleaning_plan(
                         else:
                             detail = f"'{column}' has no numeric values; skipped."
                     else:
-                        text = _normalized_text_series(series)
+                        text = normalized_text(series)
                         if text.notna().any():
                             fill_value = text.mode().iloc[0]
                             filled = int(text.isna().sum())
@@ -784,6 +851,13 @@ def check_identifiability(
     if treatment_name not in node_names or outcome_name not in node_names:
         result["note"] = "Suggested treatment/outcome are not connected by the proposed edges."
         return result
+    if treatment_name == outcome_name:
+        result["note"] = "Treatment and outcome must be two different variables."
+        return result
+    if not nx.is_directed_acyclic_graph(directed_graph):
+        result["checked"] = True
+        result["note"] = "The graph contains a directed cycle, so no effect is identifiable from it. Remove the cycle."
+        return result
 
     try:
         model = get_causal_model_class()(
@@ -995,6 +1069,22 @@ def build_model_variants(
     return unique_variants
 
 
+def _largest_standard_error(
+    data_frame: pd.DataFrame, models: list[dict[str, Any]], treatment_name: str, outcome_name: str
+) -> float | None:
+    """The largest standard error of the treatment coefficient over the compared graphs, from the
+    linear regression on each graph's adjustment set."""
+    from .services import compute_confounder_sensitivity_sweep
+
+    errors = [
+        compute_confounder_sensitivity_sweep(
+            data_frame, treatment_name, outcome_name, entry["adjustment_set"], entry["estimated_effect"]
+        )["standard_error"]
+        for entry in models if entry["estimated_effect"] is not None
+    ]
+    return max((error for error in errors if error), default=None)
+
+
 @suppress_numeric_estimation_warnings
 def compare_model_variants(
     data_frame: pd.DataFrame,
@@ -1018,6 +1108,7 @@ def compare_model_variants(
             "edges": [f"{source} -> {target}" for source, target in variant["edges"]],
             "estimated_effect": None,
             "method_name": "",
+            "adjustment_set": [],
             "error": "",
         }
         if treatment_name not in node_names or outcome_name not in node_names:
@@ -1030,6 +1121,7 @@ def compare_model_variants(
             )
             entry["estimated_effect"] = float(result["estimated_effect"])
             entry["method_name"] = result["method_name"]
+            entry["adjustment_set"] = sorted(result.get("adjustment_set") or [])
         except Exception as exc:
             entry["error"] = str(exc)
         models.append(entry)
@@ -1065,9 +1157,24 @@ def compare_model_variants(
         stability["relative_spread"] = round(relative_spread, 4)
         stability["same_sign"] = same_sign
 
-        effects_text = ", ".join(f"{value:.4f}" for value in effects)
+        effects_text = ", ".join(f"{value:.4g}" for value in effects)
         stability["stable_threshold"] = STABLE_RELATIVE_SPREAD
-        if same_sign and relative_spread <= STABLE_RELATIVE_SPREAD:
+        standard_error = _largest_standard_error(data_frame, models, treatment_name, outcome_name)
+        stability["standard_error"] = standard_error
+        within_error = bool(standard_error and spread <= standard_error)
+        if within_error and not (same_sign and relative_spread <= STABLE_RELATIVE_SPREAD):
+            # Near zero, 15% of the estimate is less than its own uncertainty, and the sign is
+            # decided by noise. A gap that small is no disagreement between the graphs.
+            stability["verdict"] = "stable"
+            stability["summary"] = (
+                f"The estimates under {len(effects)} competing model structures ({effects_text}) differ by "
+                f"{spread:.3g}, less than one standard error ({standard_error:.3g}), so the choice between these "
+                "graphs does not matter here."
+                + ("" if max_abs >= 2 * standard_error else
+                   " None of them is clearly different from zero.")
+                + " All of them could still share a missing confounder."
+            )
+        elif same_sign and relative_spread <= STABLE_RELATIVE_SPREAD:
             stability["verdict"] = "stable"
             stability["summary"] = (
                 f"The estimated effect is stable across {len(effects)} competing model structures "

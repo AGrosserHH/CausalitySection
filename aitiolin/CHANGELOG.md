@@ -1,5 +1,140 @@
 # Changelog
 
+## Fixes to reading, coding, time series and saving — 2026-12-17
+
+Not yet part of a tagged version. Results change for two-valued outcomes not coded 0/1, for text
+columns that hold numbers or dates, for time-series edges, for the robustness score and for the
+root-cause ranking. A bundle whose recorded cleaning changed a column with decimal commas, thousands
+separators, day-first dates or infinite values no longer restores: the same steps now give other
+values, and the check of the cleaned file's hash refuses them.
+
+Data and coding
+
+- Fix a reversed sign in Run Inference. An outcome with two values other than 0 and 1 was recoded
+  with the more common value as 0, so an outcome coded 1/2 with mostly 2 gave +0.20 where the
+  robustness dashboard gave -0.20. Outcomes now keep their values everywhere, and the result says
+  what a change of such an outcome means as a share.
+- Fix columns shifted by a trailing comma. With one field more in the rows than in the header, every
+  value was read under the name of the column before it. Empty surplus fields are ignored, a surplus
+  value is refused with its line number, and spaces around column names are removed.
+- Read numbers and dates in text columns one way everywhere (`reading.py`). "58,8" was read as a
+  date, "1,5" became 15 in the cleaning step, dates such as 13.02.2024 and 03.02.2024 were read
+  in two different orders within one column, and a number column with 25% "unknown" was coded
+  alphabetically. Decimal commas, thousands separators and the order of day and month are now decided
+  for the whole column; what was decided, what is ambiguous and what could not be read is reported
+  with the result.
+- Fix cleaning that answered with an error although it had been applied, so that trying again applied
+  it twice. A missing value in the first rows was enough. The file, the plan and the answer now change
+  together or not at all.
+- Profile: infinite values no longer stop it and are reported. `amount_paid`, `bid` and `humid` are no
+  longer taken for identifiers. Yes/no columns are filled with the most frequent answer, and no fill is
+  suggested for dates; on text such as "Yes" or a date the suggested median did nothing.
+- A cleaning step leaves a column alone that it does not fit. "Normalize datetime" emptied columns
+  without dates, and the log transform emptied columns without numbers.
+
+Graphs and queries
+
+- Fix edges that disappeared when drawn during an automatic save: the answer about the saved graph was
+  drawn over the canvas, and the next save made it permanent. Cleaning that drops a column no longer
+  discards unsaved edges either.
+- Fix a rejected save that deleted the edges of the stored graph.
+- Refuse a query with the same variable as treatment and outcome, and every estimate on a graph with a
+  cycle. Some endpoints answered 0.0, some failed with an internal error, some ignored the cycle.
+- Identification now checks overlap. It only checked that the treatment varies, and gave "trust" and
+  "overlap ok" to groups with nothing in common. Categories are compared with a propensity model; for a
+  numeric treatment the check is how much it still varies once the adjustment variables are known. New
+  fields `overlap_status` and `overlap_note`; `overlap_ok` is null where overlap was not assessed. A
+  graph without a path from treatment to outcome is rejected with the reason.
+- Results stay on screen but are marked as outdated once the data, graph, treatment or outcome they were
+  calculated from has changed.
+- The Copilot summary describes the remaining suggestions after one is accepted. It called all of them
+  supported and recommended.
+
+Time series
+
+- Compare the strength of an edge with chance. The strongest of several lags is rarely small, so
+  unrelated series were "supported" in up to 23% of cases. Edges and windows now report `chance_p`,
+  corrected for the number of lags and for series that move slowly, and an edge above 0.05 is
+  `within_chance`. In simulations unrelated series are supported in 2 to 7% of cases and unrelated trends in
+  none; short series with a real effect are also more often left undecided.
+- A lag is a distance in time, not a number of rows. A missing year used to turn the value of two years
+  ago into last year's. The response states the step (`time_step`: "1 year", "1 business day"); where
+  times are irregular a lag still counts rows, and says so.
+- Categories with three or more levels are `not_assessed`: the strength depended on their names. Several
+  rows per point in time without an entity column are refused, and rows without an entity are left out
+  instead of forming one of their own.
+- Restoring the graph after the preview of a window keeps the status shown on the edges.
+
+Robustness and root cause
+
+- The robustness score counted refuters that ran, not refuters that passed. Each refuter now has an
+  expectation, a verdict and `passed`. The score is the mean of estimator agreement, refuters passed and
+  the assumed confounder strengths at which the estimate keeps its sign, so it is lower than before. A new
+  line states how many standard errors the estimate is from zero.
+- The placebo treatment is the shuffled treatment. It was a standard normal variable, whose effect per unit
+  cannot be compared with the estimate. The partial-R² check uses the strongest confounder, not the first
+  in the alphabet.
+- The dashboard's robustness value no longer drops to 0 for an almost exact fit, and neither the
+  dashboard nor the comparison of competing graphs calls a gap of less than one standard error a
+  disagreement.
+- The root-cause ranking uses standard deviations. A weak cause in millimetres came before a strong one in
+  metres. Categories no longer depend on their names, and the second list is called what it is: a
+  comparison of the two halves of the file.
+
+Packages
+
+- Update the frontend packages with known vulnerabilities (15 reports, among them Vue, Vite,
+  follow-redirects and ws). Four moderate ones remain in `js-beautify`, which only the tests use and for which
+  there is no fixed release.
+
+## Seven fixes: year columns, lags, missing values and estimates near zero — 2026-12-13
+
+Not yet part of a tagged version. Results change for time-series edges, for columns with missing
+categories and for checks of estimates near zero.
+
+- Fix a conversion error that stopped every analysis of a file with one missing value in a text column.
+  Missing categories and yes/no values are filled with the most frequent value; the median of category
+  codes could fall between two categories.
+- Time-series mode fills nothing in. A value filled with the median of all periods counted as observed.
+  Each window reports its observed pairs (`pairs`).
+- Fix numeric time columns. The year 2000 was shown as 1970-01-01T00:00:00.000002. Whole numbers from
+  1800 to 2200 are calendar years, other numbers an ordered index (`time_kind`).
+- Report the lag most windows chose instead of the average, which could name a lag no window had chosen.
+  Lags chosen equally often are listed as a tie (`best_lag_tied`, `lag_counts`).
+- An association that is clear in two windows but positive in one and negative in another is
+  `direction_unstable`, not "supported".
+- Fix the robustness value of a reviewed comparison for an almost exact fit: it reported 0% instead of
+  100%. The check says when the regression fits the rows almost exactly.
+- Checks of a reviewed comparison, and the comparison of two recorded runs, no longer flag differences
+  smaller than one standard error. Near zero, 15% of the estimate is less than its own uncertainty.
+  New fields: `standard_error` and `within_uncertainty`.
+
+## Checks that refer to a reviewed comparison — 2026-12-11
+
+Not yet part of a tagged version. Adds one endpoint and one kind of record; no existing result
+changes.
+
+- Reviewed comparison: "Run checks for this comparison" checks a recorded comparison on its own
+  definition. The request names the run and nothing else, and the checks repeat that
+  comparison's calculation on the same rows, treatment values, coding, target population and
+  adjustment variables. Until now the only robustness checks were the dashboard under Run
+  Inference, which codes variables its own way and could not refer to a reviewed comparison.
+- Five checks: the other estimators that fit the comparison (flagged when the adjusted estimates
+  lie more than 15% of the largest one apart), 100 runs with the treatment shuffled, 20 runs with
+  an added noise variable, 20 runs on random 80% subsets, and the robustness value of Cinelli and
+  Hazlett (2020) for the linear outcome regression. Each states what it found, what it flags and
+  what it cannot show. On the Churn sample, month-to-month against two-year contracts, the
+  estimators range from -25.9 to -37.6 percentage points, which is flagged; the other checks pass.
+- `POST /api/analysis/checks/` with `run_id`. Refused with `stale_state` when the saved data, the
+  graph or the application changed after the comparison was recorded, and with `not_reproduced`
+  when the recorded estimate does not come out again. A descriptive difference has no checks.
+- The checks are recorded as `p1_checks` under the comparison's analysis key. Exporting them
+  includes the comparison, and the bundle still restores it.
+- The engine has `point_estimate`, the calculation behind the number `analyze` reports. A test
+  holds the two equal for every method and target population.
+- Not included: benchmarks of the robustness value against observed variables, a placebo outcome,
+  and the three repeated checks above 10,000 observations. The robustness dashboard is unchanged.
+
 ## Matching ties, label-independent edge checks and time-series evidence — 2026-12-11
 
 Not yet part of a tagged version. Results change for propensity matching with tied scores, for

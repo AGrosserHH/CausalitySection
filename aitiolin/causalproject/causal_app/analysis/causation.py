@@ -17,12 +17,18 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
+from .subgroups import subgroup_check
+
 REFERENCE = 'Tian and Pearl (2000), Probabilities of causation: bounds and identification'
 # Every bootstrap sample fits the model again; same limits as the weighting bootstrap of the effect.
 BOOTSTRAP_ROW_LIMIT = 10000
 MINIMUM_SUCCESS_SHARE = 0.9
 MINIMUM_SAMPLES = 40
 SMALL_GROUP = 10
+# The unobserved share is learned from the other group. With few of the cases it depends on there, the
+# bootstrap interval is too narrow: simulated with weighting, the 95% interval of PN held the truth in 88%
+# of the datasets with about 4 events among the controls, 91% with 10 and 93% with 18 (CoverageTests).
+FEW_IN_OTHER_GROUP = 20
 TOLERANCE = 1e-9
 FAILURES = (ValueError, ZeroDivisionError, FloatingPointError, np.linalg.LinAlgError)  # AnalysisError is a ValueError
 
@@ -99,16 +105,22 @@ def _intervals(d, counterfactual, single):
         return _unavailable(f'The full-refit bootstrap is limited to {BOOTSTRAP_ROW_LIMIT:,} observations.'), {}
     rng = np.random.default_rng([spec['seed'], 4])
     samples = {'PN': [], 'PS': [], 'PNS': []}
+    rejected = {'failed_fits': 0, 'impossible_shares': 0}
     for _ in range(spec['bootstrap_reps']):
         rows = rng.integers(0, len(d.t), len(d.t))
         t = d.t[rows]
-        if t.min() == t.max():
-            continue
         try:
+            if t.min() == t.max():
+                raise ValueError('Only one group in this sample.')
             shares = observed_and_estimated(replace(d, t=t, y=d.y[rows], x=d.x[rows]), counterfactual)
+            if not np.isfinite([shares.treated_without, shares.control_with]).all():
+                raise ValueError('No finite share in this sample.')
         except FAILURES:
+            rejected['failed_fits'] += 1
             continue
-        if not np.isfinite([shares.treated_without, shares.control_with]).all():
+        # The rule of the estimate itself: a share outside 0-100% is not cut off and used.
+        if not _possible(shares):
+            rejected['impossible_shares'] += 1
             continue
         for name, limits in ranges(_limited(shares)).items():
             if limits is not None:
@@ -121,10 +133,18 @@ def _intervals(d, counterfactual, single):
             values = np.array(values)
             result[name] = {'lower': float(np.quantile(values[:, 0], tail)),
                             'upper': float(np.quantile(values[:, 0 if single else 1], 1 - tail))}
+    counts = {'requested_replicates': spec['bootstrap_reps'], 'successful_replicates': len(samples['PNS']),
+              # PN needs treated rows with the event and PS controls without it; a sample can have none.
+              'successful_replicates_by_quantity': {name: len(values) for name, values in samples.items()},
+              'rejected_replicates': rejected}
     if not result:
-        return _unavailable('Too many bootstrap refits failed; no partial interval is presented.'), {}
-    return {'status': 'available', 'level': spec['confidence'], 'requested_replicates': spec['bootstrap_reps'],
-            'successful_replicates': len(samples['PNS']), 'seed': spec['seed'],
+        if rejected['impossible_shares'] > rejected['failed_fits']:
+            reason = (f"In {rejected['impossible_shares']} of {spec['bootstrap_reps']} bootstrap samples the model put a share outside "
+                      '0–100%, and too few samples are left. Choose logistic outcome regression or weighting.')
+        else:
+            reason = 'Too many bootstrap refits failed; no partial interval is presented.'
+        return {**_unavailable(reason), **counts}, {}
+    return {'status': 'available', 'level': spec['confidence'], **counts, 'seed': spec['seed'],
             'method': ('Percentile bootstrap, the model refitted in every replicate; '
                        + ('around the single value' if single else 'from the lower to the upper end of the range')),
             'scope': 'Independent observations; excludes graph and unmeasured-confounding uncertainty.'}, result
@@ -138,10 +158,11 @@ def _span(low, high):
     return f'about {_percent(low)}' if _percent(low) == _percent(high) else f'between {_percent(low)} and {_percent(high)}'
 
 
-def probabilities_of_causation(d, counterfactual, text):
+def probabilities_of_causation(d, counterfactual, text, effect_and_interval=None):
     """PN, PS and PNS for one prepared comparison, with the sentences that say what they mean here.
 
-    `text` turns a category value into the form the panel shows.
+    `text` turns a category value into the form the panel shows. `effect_and_interval` estimates the
+    effect in a subgroup; without it the selected subgroups are not checked.
     """
     spec = d.spec
     if not applies(spec):
@@ -165,8 +186,26 @@ def probabilities_of_causation(d, counterfactual, text):
     limits = ranges(shares)
     assumed = bool(spec.get('monotonic_effect'))
     fits = shares.treated >= shares.treated_without - TOLERANCE and shares.control_with >= shares.control - TOLERANCE
-    single = assumed and fits
+    in_subgroups = subgroup_check(d, effect_and_interval, event) if effect_and_interval else None
+    contradicted = bool(in_subgroups) and in_subgroups['status'] == 'contradicted'
+    single = assumed and fits and not contradicted
     interval, spread = _intervals(d, counterfactual, single)
+    doubts = []
+    if spread:
+        doubts += [f"{name} has no bootstrap interval: only {used} of {interval['requested_replicates']} samples contain such an "
+                   'observation and could be used.'
+                   for name, used in interval['successful_replicates_by_quantity'].items()
+                   if name not in spread and limits[name] is not None]
+    for name, count, cases in (('PN', int(((d.t == 0) & (d.y == 1)).sum()), f'controls with {event}'),
+                               ('PS', int(((d.t == 1) & (d.y == 0)).sum()), f'treated observations without {event}')):
+        if name not in spread:
+            continue
+        if not count:
+            # Every sample then repeats the same share: the interval would have no width, however few rows there are.
+            del spread[name]
+            doubts.append(f'{name} has no bootstrap interval: there are no {cases}, so the samples cannot show how uncertain it is.')
+        elif count < FEW_IN_OTHER_GROUP:
+            doubts.append(f'The bootstrap interval of {name} may be too narrow: it depends on only {count} {cases}.')
 
     had_event = int(((d.t == 1) & (d.y == 1)).sum())
     no_event = int(((d.t == 0) & (d.y == 0)).sum())
@@ -199,16 +238,21 @@ def probabilities_of_causation(d, counterfactual, text):
         notes.append(
             f'You assumed that the treatment never prevents {event}, but the method estimates a lower share with {event} '
             'under the treatment in at least one group. The two do not go together, so no single values are given.')
+    elif assumed and contradicted:
+        notes.append(
+            f'You assumed that the treatment never prevents {event}, but it lowers the share with {event} in at least one of your '
+            'subgroups. The two do not go together, so no single values are given.')
     if shares.treated < shares.treated_without and shares.control_with < shares.control:
         notes.append(
             f'The treatment lowers the share with {event} here, so the lower ends are 0%. To ask what the treatment '
             'prevents, select the other outcome value as the event.')
+    notes.extend(doubts)
     for group, count in (('PN', had_event), ('PS', no_event)):
         if 0 < count < SMALL_GROUP:
             notes.append(f'{group} rests on only {count} observation{"s" if count != 1 else ""}.')
     return {
         'status': 'available', 'reason': '', 'monotonic_effect_assumed': assumed, 'single_values': single,
-        'quantities': quantities, 'interval': interval,
+        'quantities': quantities, 'interval': interval, 'subgroup_check': in_subgroups,
         'shares': {'treated_observed': shares.treated, 'treated_without_treatment': shares.treated_without,
                    'control_observed': shares.control, 'control_with_treatment': shares.control_with,
                    'treated_fraction': shares.treated_rows},

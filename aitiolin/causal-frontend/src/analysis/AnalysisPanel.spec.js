@@ -72,8 +72,10 @@ describe('Reviewed comparison panel',()=>{
  const causationText=w=>w.find('.causation').text()
  it('shows PN, PS and PNS with their question, the interval and an explanation',async()=>{
   const w=await recordedPanel({...recorded,probabilities_of_causation:causation})
-  expect(w.findAll('.causation tbody tr').map(r=>r.findAll('td').map(c=>c.text()))).toEqual([['Question of PN?','Answer of PN.','84.6% to 100.0%'],['Question of PS?','Answer of PS.','21.6% to 25.5%'],['Question of PNS?','Answer of PNS.','31.1% to 37.3%']])
+  expect(w.findAll('.causation table').at(0).findAll('tbody tr').map(r=>r.findAll('td').map(c=>c.text()))).toEqual([['Question of PN?','Answer of PN.','84.6% to 100.0%'],['Question of PS?','Answer of PS.','21.6% to 25.5%'],['Question of PNS?','Answer of PNS.','31.1% to 37.3%']])
   for(const part of ['Ranges: every value in between','95% bootstrap interval','With T = 1, 42.7% had Y = 1.','PN rests on only 4 observations.','Why a range?','When is there a single value?','do not report a single number'])expect(causationText(w)).toContain(part)
+  // Three uncertainties that are easily taken for one another.
+  expect(w.findAll('.uncertainties tbody th').map(h=>h.element.firstChild.textContent)).toEqual(['Range','Bootstrap interval','Sensitivity'])
  })
  it('says why there are none, or why an interval is missing',async()=>{
   const w=await recordedPanel({...recorded,probabilities_of_causation:{status:'not_applicable',reason:'They need an outcome with two values.'}})
@@ -84,6 +86,15 @@ describe('Reviewed comparison panel',()=>{
   // A run recorded before these quantities existed.
   expect((await recordedPanel()).find('.causation').exists()).toBe(false)
  })
+ it('says how many bootstrap samples each interval rests on, and why some were rejected',async()=>{
+  const shown=async counts=>causationText(await recordedPanel({...recorded,probabilities_of_causation:{...causation,interval:{...causation.interval,requested_replicates:200,...counts}}}))
+  const all=await shown({successful_replicates_by_quantity:{PN:200,PS:200,PNS:200},rejected_replicates:{impossible_shares:0,failed_fits:0}})
+  expect(all).toContain('Bootstrap samples used: 200 of 200.');expect(all).not.toContain('rejected because')
+  const mixed=await shown({successful_replicates_by_quantity:{PN:181,PS:185,PNS:185},rejected_replicates:{impossible_shares:12,failed_fits:3}})
+  expect(mixed).toContain('Bootstrap samples used, of 200: PN 181, PS 185, PNS 185. 12 rejected because the model put a share outside 0–100%; 3 rejected because the model could not be fitted.')
+  // Recorded before the counts existed.
+  expect(await shown({})).not.toContain('Bootstrap samples used')
+ })
  it('asks for the assumption only where it applies, and sends it only when ticked',async()=>{
   const w=await reviewed(),assumption=()=>w.findAll('label').find(l=>l.text().startsWith('For PN, PS and PNS'))
   const sent=()=>{mocks.post.mockClear();return runAndCapture(w)}
@@ -91,6 +102,24 @@ describe('Reviewed comparison panel',()=>{
   await assumption().find('input').setValue(true);expect((await sent()).monotonic_effect).toBe(true)
   await methodSelect(w).setValue('descriptive_difference');await flushPromises()
   expect(assumption()).toBeUndefined();expect((await sent())).not.toHaveProperty('monotonic_effect')
+ })
+ it('lets adjustment variables be selected for the subgroup check',async()=>{
+  const w=await reviewed(),choice=()=>w.find('input[aria-label="Check in subgroups of X"]')
+  await choice().setValue(true);expect((await runAndCapture(w)).subgroups).toEqual(['X'])
+  await w.find('input[aria-label="Adjust for X"]').setValue(false);expect(choice().attributes('disabled')).toBeDefined()
+  await methodSelect(w).setValue('descriptive_difference');await flushPromises();expect(choice().exists()).toBe(false)
+ })
+ it('shows the effect in each subgroup and what it says about the assumption',async()=>{
+  const row=(label,effect,interval,reading,note='')=>({variable:'X',label,observations:500,treated:250,effect,interval,reading,note})
+  const subgroup_check={status:'contradicted',summary:'The treatment lowers the share in 1 of 4 subgroups.',method:'Intervals hold for all 4 together.',level:.95,variables:['X'],subgroups:[
+   row('X = a',-.21,{lower:-.31,upper:-.11},'contradicts'),row('X = b',-.02,{lower:-.12,upper:.08},'lower_within_chance'),row('X = c',.25,{lower:.15,upper:.35},'not_lower'),row('X = d',null,null,'not_assessed','Too few cases.')]}
+  const w=await recordedPanel({...recorded,probabilities_of_causation:{...causation,subgroup_check}}),text=w.find('.subgroups').text()
+  expect(text).toContain('Assumption contradicted. The treatment lowers the share in 1 of 4 subgroups.');expect(text).toContain('Small opposite effects easily go unnoticed')
+  expect(w.findAll('.subgroups tbody tr').map(r=>r.findAll('th,td').map(c=>c.text()))).toEqual([
+   ['X = a','500','-21.00 percentage points','-31.0 to -11.0','Contradicts the assumption'],['X = b','500','-2.00 percentage points','-12.0 to 8.0','Lower, but within chance'],
+   ['X = c','500','25.00 percentage points','15.0 to 35.0','Not lower'],['X = d','500','Not available','Not available','Not assessedToo few cases.']])
+  // Nothing selected, or recorded before the check existed.
+  for(const none of [{subgroup_check:null},{}])expect((await recordedPanel({...recorded,probabilities_of_causation:{...causation,...none}})).find('.subgroups').exists()).toBe(false)
  })
  it('compares the ranges of the other methods, if the checks have them',async()=>{
   const [first,...others]=checked.checks,ranges={PN:[.605,1],PS:null,PNS:[.259,.384]}

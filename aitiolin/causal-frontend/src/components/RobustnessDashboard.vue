@@ -25,18 +25,23 @@
         </ul>
       </article>
       <div class="content-grid">
-        <article><h4>Estimator comparison</h4>
+        <article>
+          <h4>Estimator comparison</h4>
           <p v-if="!result.estimator_comparison?.length">No estimator comparison recorded.</p>
           <ul><li v-for="item in result.estimator_comparison || []" :key="item.method_name"><strong>{{ item.method_name }}</strong>: {{ item.status === 'not_applicable' ? 'Not applicable. ' + item.note : item.error ? 'Unavailable: ' + item.error : metric(item.estimated_effect) }}</li></ul>
           <p>Agreement can still reflect shared bias. An error or a method that does not apply is not a passed check.</p>
         </article>
-        <article><h4>Individual refutations</h4>
+        <article>
+          <h4>Individual refutations</h4>
           <p v-if="!Object.keys(result.refutations || {}).length">No refutations recorded.</p>
-          <ul><li v-for="(value, key) in result.refutations || {}" :key="key"><strong>{{ key.replaceAll('_', ' ') }}</strong>: {{ evidenceStatus(value) }}
-            <span v-if="value.verdict"> · {{ value.verdict }}</span>
-            <span v-else-if="finite(value.delta) !== null"> · change {{ metric(value.delta) }}</span>
-            <details><summary>Check details</summary><pre>{{ JSON.stringify(value, null, 2) }}</pre></details>
-          </li></ul>
+          <ul>
+            <li v-for="(value, key) in result.refutations || {}" :key="key">
+              <strong>{{ key.replaceAll('_', ' ') }}</strong>: {{ evidenceStatus(value) }}
+              <span v-if="value.verdict"> · {{ value.verdict }}</span>
+              <span v-else-if="finite(value.delta) !== null"> · change {{ metric(value.delta) }}</span>
+              <details><summary>Check details</summary><pre>{{ JSON.stringify(value, null, 2) }}</pre></details>
+            </li>
+          </ul>
         </article>
       </div>
       <article>
@@ -57,19 +62,24 @@
         <p v-else>No usable sensitivity curve was returned. This is not evidence of robustness.</p>
         <p v-if="sweep?.summary">{{ sweep.status === 'ok' ? 'Model behind the curve: ' : '' }}{{ sweep.summary }}</p>
         <p v-if="finite(sweep?.robustness_value) !== null">Robustness value: {{ metric(sweep.robustness_value) }}. At this strength the curve reaches zero.</p>
-        <details v-if="result.sensitivity_points?.length"><summary>Exact sensitivity values</summary>
+        <details v-if="result.sensitivity_points?.length">
+          <summary>Exact sensitivity values</summary>
           <div class="table-wrap"><table><caption>Hypothesised strength and adjusted effect</caption><thead><tr><th scope="col">Strength</th><th scope="col">Adjusted effect</th></tr></thead><tbody><tr v-for="(point, index) in result.sensitivity_points" :key="index"><td>{{ metric(point.confounder_strength) }}</td><td>{{ metric(point.adjusted_effect) }}</td></tr></tbody></table></div>
         </details>
         <details v-for="(value, key) in result.sensitivity || {}" :key="key"><summary>{{ key.replaceAll('_', ' ') }} — {{ evidenceStatus(value) }}</summary><pre>{{ JSON.stringify(value, null, 2) }}</pre></details>
       </article>
-      <article><h4>Competing causal models</h4>
+      <article>
+        <h4>Competing causal models</h4>
         <p v-if="!comparison">No competing-model comparison supplied. Run “Compare alternative DAGs” in the guide or use the Causality Agent.</p>
         <template v-else-if="matchedComparison">
           <p>{{ comparison.stability?.summary || 'Inspect each result and its assumptions.' }}</p>
-          <div class="table-wrap"><table><caption>Models compared for this recorded analysis</caption>
-            <thead><tr><th scope="col">Model</th><th scope="col">Estimate</th></tr></thead>
-            <tbody><tr v-for="model in comparison.models || []" :key="model.key"><td>{{ model.name || model.key }}</td><td>{{ metric(model.estimated_effect) }}</td></tr></tbody>
-          </table></div>
+          <div class="table-wrap">
+            <table>
+              <caption>Models compared for this recorded analysis</caption>
+              <thead><tr><th scope="col">Model</th><th scope="col">Estimate</th></tr></thead>
+              <tbody><tr v-for="model in comparison.models || []" :key="model.key"><td>{{ model.name || model.key }}</td><td>{{ metric(model.estimated_effect) }}</td></tr></tbody>
+            </table>
+          </div>
           <p>Alternative graphs probe selected assumptions; they do not cover every plausible causal structure.</p>
           <details><summary>Model assumptions and full comparison details</summary><pre>{{ JSON.stringify(comparison, null, 2) }}</pre></details>
         </template>

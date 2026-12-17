@@ -248,6 +248,19 @@ the result contains `probabilities_of_causation`:
 - *Single values need an assumption.* If the treatment never prevents the event for anyone, the lower end
   is the value. Tick the box in the panel, or send `"monotonic_effect": true` in the specification.
   The data can contradict the assumption, and then no single values are given, but never confirm it.
+- *Testing that assumption in subgroups.* Tick "Check in subgroups" for adjustment variables, or send
+  `"subgroups": ["tenure"]`. The method of the comparison is fitted again in every category, or below
+  and above the median of a number, up to 20 subgroups. Intervals are widened so that they hold for all
+  of them together (Bonferroni). If one lies entirely below zero, the treatment prevents the event for
+  somebody there, and no single values are given. It is not assessed where fewer than 10 events, or 10
+  observations without the event, would be expected in the smaller group if the treatment changed
+  nothing, and not for matching, which has no interval.
+- *What the subgroup check can and cannot find.* In simulated data without any effect it found a contradiction
+  in 1 to 1.5% of the datasets on average and in 3 to 7% in the worst situation. Where the treatment prevented the event in 40%
+  of the rows, it found a drop of 20 percentage points in about 80% of the datasets with 500 rows, and a
+  drop of 10 points in a third of those with 1,000 rows and 90% of those with 3,000. Smaller drops
+  mostly go unnoticed, and so does any that does not follow the selected variables. No
+  contradiction is therefore no confirmation.
 - *Where they come from.* The observed share with the event in both groups, and the share each group would
   have had under the other treatment, estimated by the method of the comparison (its ATT and ATC). They
   inherit the graph, the adjustment and every problem of overlap, and do not depend on the selected
@@ -256,8 +269,30 @@ the result contains `probabilities_of_causation`:
 - *How much the method matters.* The checks below list the ranges under every estimator. For churn
   (month-to-month against a two-year contract) PN starts at 61% with linear regression, 86% with
   logistic regression, 98% with matching and 99% with weighting.
+- *The range is not a confidence interval.* It says which values fit the estimated shares, and more
+  observations do not make it narrower. The bootstrap interval says how far its ends would move with
+  another sample. Neither covers a wrong graph, a wrong method or an unobserved confounder.
 - *Intervals* are percentile bootstraps with the model refitted, from the lower to the upper end of the range
-  or around the single value; none for matching or above 10,000 observations.
+  or around the single value; none for matching or above 10,000 observations. Samples in which the
+  model puts a share outside 0–100% are rejected and counted. If more than a tenth is lost, there is none.
+- *How good the intervals are.* Share of 1,000 simulated datasets in which the 95% interval contained the true range,
+  where the method's own model is right:
+
+  | Method | Rows | Event without / with treatment | PN | PS | PNS |
+  |---|---|---|---|---|---|
+  | Linear regression | 300 | 3% / 23% | 99% | 94% | 94% |
+  | Linear regression | 300 | 57% / 97% | 93% | 100% | 93% |
+  | Logistic regression | 300 | 2% / 20% | 98% | 92% | 93% |
+  | Logistic regression | 1,000 | 2% / 20% | 95% | 94% | 94% |
+  | Logistic regression | 300 | 80% / 98% | 94% | 98% | 93% |
+  | Weighting | 300 | 2% / 20% | 90% | 92% | 92% |
+  | Weighting | 1,000 | 2% / 20% | 92% | 94% | 94% |
+  | Weighting | 300 | 80% / 98% | 94% | 90% | 93% |
+
+  The two linear cases have an interval in 88% and 78% of the datasets. PN depends on the controls with the
+  event and PS on the treated observations without it: with none there is no interval, below 20 a
+  note says that it may be too narrow. To repeat the simulation (it takes long), set
+  `AITIOLIN_COVERAGE_DATASETS=1000` and run `python manage.py test causal_app.analysis.test_causation`.
 - If the treatment lowers the share with the event, the lower ends are 0%. To ask what the treatment
   prevents, select the other outcome value as the event.
 

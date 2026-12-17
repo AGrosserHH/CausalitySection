@@ -25,8 +25,10 @@
       <ol>
         <li>Review the preset DAG and sample limitations on the canvas.</li>
         <li><button type="button" :disabled="busy || !graphId || !reviewed" @click="$emit('estimate')">Estimate under this graph</button></li>
-        <li><button type="button" :disabled="busy || !hasEstimate" @click="$emit('check')">Run diagnostic checks</button>
-            <button type="button" :disabled="busy || !hasEstimate" @click="$emit('compare')">Compare alternative DAGs</button></li>
+        <li>
+          <button type="button" :disabled="busy || !hasEstimate" @click="$emit('check')">Run diagnostic checks</button>
+          <button type="button" :disabled="busy || !hasEstimate" @click="$emit('compare')">Compare alternative DAGs</button>
+        </li>
         <li>Inspect the evidence; export a recorded run below. No result is a recommendation.</li>
       </ol>
       <button type="button" @click="guide = false">Hide guide</button>

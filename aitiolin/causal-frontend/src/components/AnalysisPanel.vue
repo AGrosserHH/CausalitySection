@@ -41,18 +41,24 @@
       <fieldset :disabled="busy">
         <legend>Review adjustment and encoding</legend>
         <p>{{ schema.warning }}</p>
-        <div class="table-wrap"><table>
-          <caption>Original variables remain DAG nodes; nominal predictors are one-hot encoded internally.</caption>
-          <thead><tr><th scope="col">Adjust</th><th scope="col">Variable</th><th scope="col">Encoding</th><th scope="col">Reference</th><th scope="col">Treatment interaction</th></tr></thead>
-          <tbody><tr v-for="cov in form.covariates" :key="cov.name">
-            <td><input v-model="cov.enabled" type="checkbox" :disabled="form.method === 'descriptive_difference'" :aria-label="`Adjust for ${cov.name}`" /></td><th scope="row">{{ cov.name }}</th>
-            <td><select v-model="cov.kind" :aria-label="`Encoding for ${cov.name}`"><option value="numeric">Numeric</option><option value="nominal">Nominal / one-hot</option></select></td>
-            <td><select v-if="cov.kind === 'nominal'" v-model="cov.reference" :aria-label="`Reference for ${cov.name}`"><option v-for="level in cov.levels" :key="level" :value="level">{{ level }}</option></select><span v-else>Not applicable</span></td>
-            <td><input v-model="cov.interaction" type="checkbox" :disabled="!cov.enabled || !REGRESSION_METHODS.includes(form.method)" :aria-label="`Treatment interaction with ${cov.name}`" /></td>
-          </tr></tbody>
-        </table></div>
+        <div class="table-wrap">
+          <table>
+            <caption>Original variables remain DAG nodes; nominal predictors are one-hot encoded internally.</caption>
+            <thead><tr><th scope="col">Adjust</th><th scope="col">Variable</th><th scope="col">Encoding</th><th scope="col">Reference</th><th scope="col">Treatment interaction</th><th v-if="causationApplies(form)" scope="col">Check in subgroups</th></tr></thead>
+            <tbody>
+              <tr v-for="cov in form.covariates" :key="cov.name">
+                <td><input v-model="cov.enabled" type="checkbox" :disabled="form.method === 'descriptive_difference'" :aria-label="`Adjust for ${cov.name}`" /></td><th scope="row">{{ cov.name }}</th>
+                <td><select v-model="cov.kind" :aria-label="`Encoding for ${cov.name}`"><option value="numeric">Numeric</option><option value="nominal">Nominal / one-hot</option></select></td>
+                <td><select v-if="cov.kind === 'nominal'" v-model="cov.reference" :aria-label="`Reference for ${cov.name}`"><option v-for="level in cov.levels" :key="level" :value="level">{{ level }}</option></select><span v-else>Not applicable</span></td>
+                <td><input v-model="cov.interaction" type="checkbox" :disabled="!cov.enabled || !REGRESSION_METHODS.includes(form.method)" :aria-label="`Treatment interaction with ${cov.name}`" /></td>
+                <td v-if="causationApplies(form)"><input v-model="cov.subgroup" type="checkbox" :disabled="!cov.enabled" :aria-label="`Check in subgroups of ${cov.name}`" /></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
         <p v-if="form.method === 'descriptive_difference'" role="note">The descriptive difference uses no adjustment variables: the selections above are kept but not sent.</p>
         <p v-else-if="!REGRESSION_METHODS.includes(form.method)" role="note">Treatment interactions need an outcome regression and are cleared for this method.</p>
+        <p v-if="causationApplies(form)">“Check in subgroups” belongs to PN, PS and PNS: it tests in each category, or in each half of a numeric variable, whether the treatment lowers the share with the event. Choose the variables before you see a result, ideally those where you could imagine the opposite effect.</p>
         <p>Numeric category codes are not automatically recognized as nominal. Check the event definition, references and measurement timing. Treatment descendants cannot be adjusted for in this total-effect path.</p>
       </fieldset>
       <fieldset :disabled="busy">
@@ -72,17 +78,24 @@
       <p>Intervals do not account for graph uncertainty or unmeasured confounding.</p>
       <ul><li v-for="warning in result.warnings" :key="warning">{{ warning }}</li></ul>
       <CausationProbabilities :data="result.probabilities_of_causation" />
-      <details open><summary>Group comparability and overlap</summary>
+      <details open>
+        <summary>Group comparability and overlap</summary>
         <p>{{ result.diagnostics.note }}</p>
         <p v-if="result.diagnostics.outside_common_range_fraction !== undefined">Outside common propensity range: {{ numberText(100 * result.diagnostics.outside_common_range_fraction) }}%.</p>
-        <div v-if="histRows.length" class="table-wrap"><table><caption>Estimated propensity distribution (counts)</caption>
-          <thead><tr><th scope="col">Bin</th><th scope="col">Treated</th><th scope="col">Control</th></tr></thead>
-          <tbody><tr v-for="row in histRows" :key="row.label"><th scope="row">{{ row.label }}</th><td><span class="bar" :style="{width: `${120 * row.treated / maxBin}px`}"></span> {{ row.treated }}</td><td><span class="bar" :style="{width: `${120 * row.control / maxBin}px`}"></span> {{ row.control }}</td></tr></tbody>
-        </table></div>
-        <div v-if="result.diagnostics.balance?.length" class="table-wrap"><table><caption>Standardized mean differences; “after” is available only for matching/weighting.</caption>
-          <thead><tr><th scope="col">Covariate</th><th scope="col">Before</th><th scope="col">After</th></tr></thead>
-          <tbody><tr v-for="row in result.diagnostics.balance" :key="row.covariate"><th scope="row">{{ row.covariate }}</th><td>{{ numberText(row.smd_before) }}</td><td>{{ numberText(row.smd_after) }}</td></tr></tbody>
-        </table></div>
+        <div v-if="histRows.length" class="table-wrap">
+          <table>
+            <caption>Estimated propensity distribution (counts)</caption>
+            <thead><tr><th scope="col">Bin</th><th scope="col">Treated</th><th scope="col">Control</th></tr></thead>
+            <tbody><tr v-for="row in histRows" :key="row.label"><th scope="row">{{ row.label }}</th><td><span class="bar" :style="{width: `${120 * row.treated / maxBin}px`}"></span> {{ row.treated }}</td><td><span class="bar" :style="{width: `${120 * row.control / maxBin}px`}"></span> {{ row.control }}</td></tr></tbody>
+          </table>
+        </div>
+        <div v-if="result.diagnostics.balance?.length" class="table-wrap">
+          <table>
+            <caption>Standardized mean differences; “after” is available only for matching/weighting.</caption>
+            <thead><tr><th scope="col">Covariate</th><th scope="col">Before</th><th scope="col">After</th></tr></thead>
+            <tbody><tr v-for="row in result.diagnostics.balance" :key="row.covariate"><th scope="row">{{ row.covariate }}</th><td>{{ numberText(row.smd_before) }}</td><td>{{ numberText(row.smd_after) }}</td></tr></tbody>
+          </table>
+        </div>
         <p v-if="result.diagnostics.weights">Effective sample sizes: treated {{ numberText(result.diagnostics.weights.treated_ess) }}, control {{ numberText(result.diagnostics.weights.control_ess) }}.</p>
         <p>{{ result.diagnostics.propensity_model }}</p>
       </details>
@@ -124,7 +137,8 @@
       <details><summary>Encoding, exclusions and full recorded output</summary><pre>{{ JSON.stringify(result, null, 2) }}</pre></details>
       <p>Use <strong>Reproducibility exports</strong> above to export this recorded comparison. The robustness dashboard under Run Inference is a separate analysis with its own variable coding; its results are not reused here.</p>
     </article>
-    <details v-if="graphId"><summary>Named runs, comparison and restore</summary>
+    <details v-if="graphId">
+      <summary>Named runs, comparison and restore</summary>
       <button type="button" :disabled="busy" @click="refreshHistory">Refresh named runs</button>
       <div class="fields"><label>First run <select v-model="compareIds[0]"><option value="">Select</option><option v-for="r in runs" :key="r.id" :value="r.id">{{ r.name }} · {{ r.created_at }}</option></select></label><label>Second run <select v-model="compareIds[1]"><option value="">Select</option><option v-for="r in runs" :key="r.id" :value="r.id">{{ r.name }} · {{ r.created_at }}</option></select></label></div>
       <button type="button" :disabled="busy || !compareIds[0] || !compareIds[1]" @click="compareRuns">Compare recorded specifications</button>
@@ -184,10 +198,10 @@ async function refreshSchema(){
   const roles=`${props.graphId}:${treatmentName.value}:${outcomeName.value}`,preserve=configuredRoles.value===roles
   const previous=new Map(form.covariates.map(c=>[c.name,{...c}]))
   schema.value=(await client.get('/api/analysis/schema/',{params:{graph_id:props.graphId,treatment:treatmentName.value}})).data
-  form.covariates=schema.value.columns.filter(c=>![treatmentName.value,outcomeName.value].includes(c.name)).map(c=>({name:c.name,kind:c.suggested_kind,reference:c.levels[0]??'',enabled:schema.value.suggested_adjustment.includes(c.name),interaction:false,...(preserve?previous.get(c.name):{}),levels:c.levels}))
+  form.covariates=schema.value.columns.filter(c=>![treatmentName.value,outcomeName.value].includes(c.name)).map(c=>({name:c.name,kind:c.suggested_kind,reference:c.levels[0]??'',enabled:schema.value.suggested_adjustment.includes(c.name),interaction:false,subgroup:false,...(preserve?previous.get(c.name):{}),levels:c.levels}))
   if(!preserve){const levels=treatmentColumn.value?.levels||[];form.treatment_kind=levels.length?'categorical':'continuous';form.control_value=levels[0]??treatmentColumn.value?.min??'';form.treatment_value=levels[1]??treatmentColumn.value?.max??'';form.outcome_kind=outcomeColumn.value?.unique_count===2?'binary':'continuous';form.event_value='';form.estimand='ATE';form.method='linear_regression';form.monotonic_effect=false}
   configuredRoles.value=roles
-  if(pendingRestore.value){const imported=pendingRestore.value;for(const k of Object.keys(form))if(k!=='covariates'&&k in imported)form[k]=imported[k];form.monotonic_effect=Boolean(imported.monotonic_effect);form.covariates=form.covariates.map(c=>{const old=imported.covariates.find(v=>v.name===c.name);return {...c,...old,enabled:Boolean(old),interaction:imported.interactions.includes(c.name)}});pendingRestore.value=null}
+  if(pendingRestore.value){const imported=pendingRestore.value;for(const k of Object.keys(form))if(k!=='covariates'&&k in imported)form[k]=imported[k];form.monotonic_effect=Boolean(imported.monotonic_effect);form.covariates=form.covariates.map(c=>{const old=imported.covariates.find(v=>v.name===c.name);return {...c,...old,enabled:Boolean(old),interaction:imported.interactions.includes(c.name),subgroup:(imported.subgroups??[]).includes(c.name)}});pendingRestore.value=null}
   message.value='Review all settings. Select the binary outcome event explicitly, then confirm.'
  }catch(e){fail(e)}finally{working.value=false}
 }

@@ -1,4 +1,9 @@
-"""PN, PS and PNS of a reviewed comparison. Pure functions: no Django, no network."""
+"""PN, PS and PNS of a reviewed comparison. Pure functions: no Django, no network.
+
+How often the bootstrap intervals contain the truth is simulated only on request, because it takes
+several minutes: AITIOLIN_COVERAGE_DATASETS=1000 python manage.py test causal_app.analysis.test_causation
+"""
+import os
 import unittest
 from unittest import mock
 
@@ -6,9 +11,9 @@ import numpy as np
 import pandas as pd
 
 from causal_app.analysis import causation
-from causal_app.analysis.causation import Shares, ranges
+from causal_app.analysis.causation import Shares, probabilities_of_causation, ranges
 from causal_app.analysis.checks import run_checks
-from causal_app.analysis.engine import AnalysisError, analyze, counterfactual_shares, prepare, validate_spec
+from causal_app.analysis.engine import AnalysisError, analyze, counterfactual_shares, key, prepare, validate_spec
 
 DAG = {'nodes': [{'name': v} for v in ['T', 'Y', 'X', 'Z']],
        'edges': [{'source': a, 'target': b} for a, b in [('X', 'T'), ('X', 'Y'), ('T', 'Y'), ('Z', 'Y')]]}
@@ -231,6 +236,152 @@ class IntervalTests(unittest.TestCase):
                 self.assertIn(reason, result['interval']['reason'])
                 self.assertEqual([item['interval'] for item in result['quantities']], [None] * 3)
                 self.assertIsNotNone(quantity(result, 'PN')['lower'])
+
+
+    def interval_of(self, frame, counterfactual, **changes):
+        d = prepare(frame, validate_spec(spec(uncertainty='auto', **changes)))
+        return probabilities_of_causation(d, counterfactual, key)
+
+    def every(self, step, then, otherwise):
+        """Estimates for the bootstrap samples: each `step`-th one is different. The first call is the estimate itself."""
+        calls = iter(range(10 ** 6))
+
+        def estimate(d):
+            call = next(calls)
+            # Some spread, and the same for the same sample whatever happens to the others.
+            return then() if call and call % step == 0 else (otherwise[0] + d.y.mean() / 50, otherwise[1])
+        return estimate
+
+    def test_a_sample_with_an_impossible_share_counts_like_a_failed_one(self):
+        frame, _ = population(600)
+
+        def failed():
+            raise AnalysisError('no fit')
+        for assumed in (False, True):
+            changes = {'monotonic_effect': True} if assumed else {}
+            for impossible in ((-.08, .5), (.1, 1.12)):
+                with self.subTest(assumed=assumed, impossible=impossible):
+                    rejected = self.interval_of(frame, self.every(20, lambda: impossible, (.1, .5)), **changes)
+                    missing = self.interval_of(frame, self.every(20, failed, (.1, .5)), **changes)
+                    self.assertEqual([item['interval'] for item in rejected['quantities']],
+                                     [item['interval'] for item in missing['quantities']])
+                    self.assertEqual(rejected['interval']['rejected_replicates'], {'failed_fits': 0, 'impossible_shares': 10})
+                    self.assertEqual(missing['interval']['rejected_replicates'], {'failed_fits': 10, 'impossible_shares': 0})
+                    self.assertEqual(rejected['interval']['successful_replicates'], 190)
+
+    def test_too_many_impossible_samples_leave_no_interval(self):
+        frame, _ = population(600)
+        result = self.interval_of(frame, self.every(8, lambda: (-.08, .5), (.1, .5)))
+        self.assertEqual(result['status'], 'available')
+        self.assertEqual(result['interval']['status'], 'unavailable')
+        self.assertIn('In 25 of 200 bootstrap samples the model put a share outside 0–100%', result['interval']['reason'])
+        self.assertEqual(result['interval']['rejected_replicates']['impossible_shares'], 25)
+        self.assertEqual([item['interval'] for item in result['quantities']], [None] * 3)
+
+    def test_linear_regression_of_a_rare_event_rejects_samples(self):
+        # The case this rule is for: nobody in the model's own words has a negative chance of the event.
+        rng = np.random.default_rng(5)
+        x, t = rng.random(300), rng.random(300) < .5
+        frame = pd.DataFrame({'T': t.astype(int), 'Y': (rng.random(300) < np.where(t, .25, .02) + .02 * x).astype(int), 'X': x})
+        interval = self.interval_of(frame, counterfactual_shares, method='linear_regression')['interval']
+        rejected = interval['rejected_replicates']['impossible_shares']
+        self.assertGreater(rejected, 0)
+        self.assertEqual(interval['successful_replicates'], 200 - rejected)
+
+    def test_samples_are_counted_for_each_quantity(self):
+        frame, _ = population(600)
+        for cases, shown in ((4, True), (1, False)):
+            with self.subTest(cases=cases):
+                rare = frame.copy()
+                rare.loc[rare.index[(rare['T'] == 1) & (rare['Y'] == 1)][cases:], 'Y'] = 0
+                result = self.interval_of(rare, lambda _d: (.001, .2))
+                used = result['interval']['successful_replicates_by_quantity']
+                self.assertLess(used['PN'], 200)
+                self.assertEqual((used['PS'], used['PNS']), (200, 200))
+                self.assertEqual(quantity(result, 'PN')['interval'] is not None, shown)
+                self.assertIsNotNone(quantity(result, 'PNS')['interval'])
+                note = f"PN has no bootstrap interval: only {used['PN']} of 200 samples"
+                self.assertEqual(any(text.startswith(note) for text in result['notes']), not shown)
+
+
+    def test_an_interval_that_rests_on_few_cases_of_the_other_group_is_doubted(self):
+        # PN needs the share of the treated without treatment, which is learned from the controls; PS the reverse.
+        frame, _ = population(3000)
+        for name, group, outcome, words in (('PN', 0, 1, 'controls with Y = 1'), ('PS', 1, 0, 'treated observations without Y = 1')):
+            cases = frame.index[(frame['T'] == group) & (frame['Y'] == outcome)]
+            for count in (0, 3, 19, 20):
+                with self.subTest(quantity=name, count=count):
+                    few = frame.copy()
+                    few.loc[cases[count:], 'Y'] = 1 - outcome
+                    result = self.interval_of(few, counterfactual_shares, method='propensity_score_weighting')
+                    notes = [note for note in result['notes'] if 'interval' in note]
+                    self.assertEqual(quantity(result, name)['interval'] is None, count == 0)
+                    if count == 20:
+                        self.assertEqual(notes, [])
+                    elif count:
+                        self.assertEqual(notes, [f'The bootstrap interval of {name} may be too narrow: it depends on only {count} {words}.'])
+                    else:
+                        self.assertEqual(notes, [f'{name} has no bootstrap interval: there are no {words}, so the samples cannot show how uncertain it is.'])
+                    # The other two keep theirs.
+                    self.assertEqual(sum(item['interval'] is None for item in result['quantities']), int(count == 0))
+
+
+# Method, rows, then intercept, effect and slope of the model that creates the event. The method's own model is
+# right in all of them, so only the sampling is tested. Shares with the event without and with the treatment:
+COVERAGE_CASES = {
+    'linear, 3% and 23%': ('linear_regression', 300, .02, .2, .03),
+    'linear, 57% and 97%': ('linear_regression', 300, .55, .4, .04),
+    'logistic, 2% and 20%': ('logistic_regression', 300, -4, 2.5, .5),
+    'logistic, 2% and 20%, 1,000 rows': ('logistic_regression', 1000, -4, 2.5, .5),
+    'logistic, 80% and 98%': ('logistic_regression', 300, 1.5, 2.5, .5),
+    'logistic, no effect': ('logistic_regression', 1000, -1, 0, .8),
+    'weighting, 2% and 20%': ('propensity_score_weighting', 300, -4, 2.5, .5),
+    'weighting, 2% and 20%, 1,000 rows': ('propensity_score_weighting', 1000, -4, 2.5, .5),
+    'weighting, 80% and 98%': ('propensity_score_weighting', 300, 1.5, 2.5, .5),
+}
+
+
+def coverage(method, rows, base, effect, slope, datasets, seed=1):
+    """Share of datasets with an interval, and how often it contains the true range and the true lower end."""
+    rng, linear = np.random.default_rng(seed), method == 'linear_regression'
+
+    def chance(z):
+        return z if linear else 1 / (1 + np.exp(-z))
+
+    def draw(n):
+        x = rng.random(n) if linear else rng.normal(size=n)
+        t = rng.random(n) < (.3 + .4 * x if linear else chance(.6 * x))
+        return x, t, chance(base + slope * x), chance(base + effect + slope * x)
+    _, t, without, with_ = draw(1_000_000)
+    truth = ranges(Shares(with_[t].mean(), without[t].mean(), without[~t].mean(), with_[~t].mean(), t.mean()))
+    shown, hits = [], {}
+    for _ in range(datasets):
+        x, t, without, with_ = draw(rows)
+        frame = pd.DataFrame({'T': t.astype(int), 'Y': (rng.random(rows) < np.where(t, with_, without)).astype(int), 'X': x})
+        for kind in ('range', 'value'):
+            d = prepare(frame, validate_spec(spec(method=method, uncertainty='auto', monotonic_effect=kind == 'value')))
+            result = probabilities_of_causation(d, counterfactual_shares, key)
+            if result['status'] != 'available':
+                continue
+            shown.append(result['interval']['status'] == 'available')
+            for item in result['quantities']:
+                if item['interval'] and (kind == 'range' or result['single_values']):
+                    low, high = truth[item['id']]
+                    upper = high if kind == 'range' else low
+                    hits.setdefault((item['id'], kind), []).append(
+                        item['interval']['lower'] <= low + 1e-9 and upper <= item['interval']['upper'] + 1e-9)
+    return float(np.mean(shown)), {name: float(np.mean(values)) for name, values in hits.items()}
+
+
+@unittest.skipUnless(os.environ.get('AITIOLIN_COVERAGE_DATASETS'), 'Slow; set AITIOLIN_COVERAGE_DATASETS to run it.')
+class CoverageTests(unittest.TestCase):
+    def test_intervals_near_the_ends_of_the_scale(self):
+        for name, case in COVERAGE_CASES.items():
+            with self.subTest(name):
+                shown, hits = coverage(*case, datasets=int(os.environ['AITIOLIN_COVERAGE_DATASETS']))
+                print(f'{name}: interval shown {shown:.0%}', {' '.join(k): f'{v:.1%}' for k, v in hits.items()})
+                # Below 95% where one group has only a handful of cases; the result then carries a note.
+                self.assertGreater(min(hits.values()), .75)
 
 
 class ChecksTests(unittest.TestCase):

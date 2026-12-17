@@ -4,7 +4,7 @@ No Django, network, files, provider calls, hidden imputation or estimator fallba
 Inference assumes independent observations and the supplied causal assumptions.
 """
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import warnings
@@ -69,7 +69,7 @@ def validate_spec(supplied):
     allowed = {'treatment','outcome','treatment_kind','outcome_kind','control_value','treatment_value',
                'event_value','estimand','method','covariates','interactions','missing','confidence',
                'uncertainty','bootstrap_reps','seed','units','name','reviewed','independent_units',
-               'monotonic_effect'}
+               'monotonic_effect','subgroups'}
     if set(s)-allowed:
         raise AnalysisError('Unknown specification fields: '+', '.join(sorted(set(s)-allowed)))
     defaults = {'treatment_kind':'categorical','outcome_kind':'continuous','estimand':'ATE',
@@ -152,6 +152,14 @@ def validate_spec(supplied):
             raise AnalysisError('The assumption that the treatment never prevents the event needs two treatment values, a binary '
                                 'outcome and an adjusted comparison.','unsupported_configuration')
         s['monotonic_effect']=True
+    subgroups=s.pop('subgroups',[])
+    if not isinstance(subgroups,list) or any(not isinstance(n,str) for n in subgroups):raise AnalysisError('Subgroups must be covariate names.')
+    if subgroups:
+        if not causation_applies(s):
+            raise AnalysisError('The subgroup check belongs to PN, PS and PNS. It needs two treatment values, a binary outcome and an '
+                                'adjusted comparison.','unsupported_configuration')
+        if len(set(subgroups))!=len(subgroups) or not set(subgroups)<=seen:raise AnalysisError('Subgroups must be unique selected covariates.')
+        s['subgroups']=subgroups
     return s
 
 def identify(dag, treatment, outcome, adjustment):
@@ -489,6 +497,29 @@ def counterfactual_shares(d):
     return np.average(d.y, weights=untreated_twins), np.average(d.y, weights=treated_twins)
 
 
+def effect_and_interval(d, confidence):
+    """The effect over all rows of `d` by the method of the comparison, for the subgroup check.
+
+    Returns (effect, (lower, upper), '') or (effect, None, why there is no interval).
+    """
+    d = replace(d, spec={**d.spec, 'estimand': 'ATE', 'confidence': confidence}, target=np.ones(len(d.t), bool))
+    regressions = {'linear_regression', 'logistic_regression'}
+    if d.spec['method'] in regressions and d.spec['uncertainty'] == 'auto':
+        effect, interval, _alerts = regression(d)
+        return effect, (interval['lower'], interval['upper']), ''
+    effect = point_estimate(d)
+    if d.spec['uncertainty'] == 'none':
+        return effect, None, 'No interval was requested.'
+    if d.spec['method'] == 'propensity_score_matching':
+        return effect, None, 'Matching has no interval, so chance cannot be ruled out.'
+    interval = bootstrap(d)
+    if interval['status'] != 'available':
+        return effect, None, interval['reason']
+    # Not the percentiles: so far out in the tails they would rest on one or two samples.
+    reach = norm.ppf((1 + confidence) / 2) * interval['standard_error']
+    return effect, (effect - reach, effect + reach), ''
+
+
 def analyze(frame,dag,supplied):
     s=validate_spec(supplied)
     if not {s['treatment'],s['outcome']}.issubset({n['name'] for n in dag.get('nodes',[])}):raise AnalysisError('Draw both comparison variables on the saved graph.','invalid_graph')
@@ -531,5 +562,5 @@ def analyze(frame,dag,supplied):
             'percentage_points':effect*100 if s['outcome_kind']=='binary' else None,
             'units':'probability (0–1)' if s['outcome_kind']=='binary' else s['units'],
             'target_population':s['estimand'],'identification':identification,'analysis_rows_sha256':d.rows_sha256,
-            'probabilities_of_causation':probabilities_of_causation(d,counterfactual_shares,key),
+            'probabilities_of_causation':probabilities_of_causation(d,counterfactual_shares,key,effect_and_interval),
             'sample':d.sample,'encoding':d.encoding,'diagnostics':diag,'method_details':extra,'warnings':alerts}

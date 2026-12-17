@@ -31,6 +31,12 @@ describe('reviewed comparison request',()=>{
       expect(requestSpec(form({monotonic_effect:true,...other}),context)).not.toHaveProperty('monotonic_effect')
     }
   })
+  it('sends the subgroups to check only for adjustment variables and where the check applies',()=>{
+    const covariates=[{name:'X',kind:'numeric',enabled:true,subgroup:true},{name:'Z',kind:'numeric',enabled:false,subgroup:true},{name:'W',kind:'numeric',enabled:true}]
+    expect(requestSpec(form({covariates}),context).subgroups).toEqual(['X'])
+    expect(requestSpec(form({covariates:covariates.slice(1)}),context)).not.toHaveProperty('subgroups')
+    for(const other of [{outcome_kind:'continuous'},{treatment_kind:'continuous'},{method:'descriptive_difference'}])expect(requestSpec(form({covariates,...other}),context)).not.toHaveProperty('subgroups')
+  })
   it('offers only the methods that fit the variable types',()=>{
     const names=(t,o)=>availableMethods(t,o).map(([m])=>m)
     expect(names('categorical','continuous')).not.toContain('logistic_regression')

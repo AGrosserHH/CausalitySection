@@ -1,5 +1,40 @@
 # Changelog
 
+## Subgroup check for the assumption behind PN, PS and PNS — 2026-12-17
+
+Not yet part of a tagged version. No existing number changes.
+
+- Reviewed comparison can test the assumption that the treatment never prevents the event. Tick "Check in
+  subgroups" for adjustment variables (`subgroups` in the specification). The effect is then
+  estimated in every category, or in each half of a numeric variable. If the treatment lowers the
+  share with the event in one of them by more than chance explains, the assumption is contradicted
+  and no single values are given, even if the average effect is positive.
+- The variables are selected before the run and recorded with it. Intervals are widened for the number
+  of subgroups, and a subgroup with too few cases is not assessed.
+- A check without a contradiction is not a confirmation, and the result says so.
+- A bundle recorded with selected subgroups cannot be restored by an earlier version. Others can.
+
+## Bootstrap intervals of PN, PS and PNS — 2026-12-17
+
+Not yet part of a tagged version. The ranges themselves do not change. Intervals change only where
+bootstrap samples gave an impossible share, or where a group has no case to learn from. The bundled
+churn sample gives the same numbers as before.
+
+- A bootstrap sample in which the model puts a share outside 0–100% is now rejected, as the estimate
+  itself always was, instead of cut off and used. If more than a tenth is lost, there is no interval
+  and the result says why. This concerns linear regression of rare or very common events.
+- The result reports how many samples each of the three rests on
+  (`successful_replicates_by_quantity`) and how many were rejected and why (`rejected_replicates`). The
+  panel shows both.
+- No interval for PN without a single control that has the event (PS: without a treated observation
+  that does not). It was shown as 100% to 100%, however few observations there were. Below 20 such
+  cases a note says that the interval may be too narrow. Both follow from a simulation of how often
+  the intervals contain the truth; see the README.
+- The explanation in the panel tells three uncertainties apart: the range, the bootstrap interval, and the
+  sensitivity to graph, method and unobserved confounding, which neither of the two contains.
+- Continuous integration uses the current major versions of the GitHub actions (Node 24). The formatting
+  warnings of the Vue templates are gone.
+
 ## Probabilities of necessity and sufficiency — 2026-12-17
 
 Not yet part of a tagged version. No existing number changes.

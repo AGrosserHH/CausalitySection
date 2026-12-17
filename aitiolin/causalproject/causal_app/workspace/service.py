@@ -168,7 +168,7 @@ def query_for(graph, payload):
 def save_record(workspace, graph, operation, before, payload, response, seed, started_at, http_status=200):
     query = query_for(graph, payload)
     safe_config = {key: payload[key] for key in (
-        "treatment", "outcome", "method_name", "estimators", "estimand", "num_simulations",
+        "treatment", "outcome", "method_name", "estimators", "estimand", "num_simulations", "exploratory",
         "time_column", "entity_column", "window_count", "max_lag", "treatment_value", "control_value") if key in payload}
     record = RunRecord.objects.create(workspace=workspace, graph=graph, operation=operation,
         analysis_key=analysis_key(before, query, seed), payload={

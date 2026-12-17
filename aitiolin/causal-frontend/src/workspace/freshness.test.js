@@ -22,5 +22,9 @@ describe("What a result was calculated from", () => {
     expect(changedInputs(undefined, recorded)).toEqual([])
     // No treatment selected is no other question.
     expect(changedInputs(recorded, { ...recorded, treatment: "" })).toEqual([])
+    // With no method selected the app chooses, and it chose the recorded one.
+    expect(changedInputs({ method: "a" }, { method: "" })).toEqual([])
+    expect(outdatedText({ method: "a", seed: "42" }, { method: "b", seed: "7" }))
+      .toContain("the estimation method and the analysis seed changed")
   })
 })

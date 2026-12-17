@@ -1,5 +1,41 @@
 # Changelog
 
+## Fixes to estimates, sensitivity and rejected questions — 2026-12-17
+
+Not yet part of a tagged version. Results change where the treatment or the outcome has missing
+values, where the graph has further causes of the outcome (sensitivity curve and robustness value),
+where matching or weighting is the baseline (no sensitivity curve, another score), and for the
+root-cause ranking of rare outcomes. The bundled samples give the same numbers as before.
+API clients: `causal_inference`, `robustness_dashboard`, `what_if_analysis` and
+`agent/compare_models` answer a rejected question with HTTP 400 unless `exploratory` is true, and
+`robustness_score` can be null.
+
+- Fix effects pulled towards zero by missing values. A missing treatment or outcome was filled in with
+  the median, so 0 and 1 could become 0, 0.5 and 1, and with 30% of the treatments missing an effect of
+  2 came out as 1.5 with the badge `trust`. Such rows are now left out of every estimate, and each
+  result says how many and why (`sample`). Above 5% the badge is at most `caution`. Filled values of
+  other variables are counted and reported, and a column with two values is never given a third.
+  (A bundle whose recorded cleaning filled an evenly split 0/1 column with 0.5 no longer restores.)
+- Fix a baseline taken from a method that had not run. Matching named first for a treatment with three
+  values became the baseline without an estimate, and the score was 0; in the other order it was 1.
+  The baseline is now the first method that ran and returned a finite number. Without one there is
+  no score.
+- Fix a sensitivity analysis that mixed models. The curve started at the baseline estimate, while the
+  standard error and the robustness value came from another regression, so the curve reached zero at
+  0.28 where the robustness value said 0.40. All of them now come from the regression behind the
+  baseline, which the result names (`model`). For matching and weighting the analysis is unavailable,
+  says why, and is left out of the score.
+- Fix root-cause scores that were all zero for an event in fewer than 10% of the rows, and for amounts
+  that are mostly zero. The rarer of two values is compared with the other one. For an outcome with one
+  value, or with categories without an order, the answer is `unavailable` with the reason.
+- Fix estimates for questions the identification checks reject. Without a directed path from treatment to
+  outcome, or without overlap, nothing is calculated. "Run anyway (exploratory)" calculates it for this
+  one question; the result stays marked.
+- Mark a result as outdated when another estimation method is chosen, and the robustness dashboard when
+  the analysis seed changes.
+- Exports of the dashboard and of the what-if and root-cause results contain the question, the graph, the
+  settings, the run and whether the result was outdated (`context`).
+
 ## Fixes to reading, coding, time series and saving — 2026-12-17
 
 Not yet part of a tagged version. Results change for two-valued outcomes not coded 0/1, for text

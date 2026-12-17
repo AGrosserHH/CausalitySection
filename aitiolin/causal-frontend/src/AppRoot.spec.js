@@ -12,9 +12,12 @@ import AppRoot from "./AppRoot.vue"
 import CausalityAgentPanel from "./components/CausalityAgentPanel.vue"
 import GraphControls from "./components/GraphControls.vue"
 import GraphCopilotPanel from "./components/GraphCopilotPanel.vue"
+import IdentificationPanel from "./components/IdentificationPanel.vue"
 import InferenceResult from "./components/InferenceResult.vue"
+import RobustnessDashboard from "./components/RobustnessDashboard.vue"
 import TimeSeriesPanel from "./components/TimeSeriesPanel.vue"
 import WorkspacePanel from "./components/WorkspacePanel.vue"
+import { workspaceState } from "./workspace/client.js"
 
 const VARIABLES = ["X", "T", "Y", "Z"].map((name, index) => ({ id: index + 1, name }))
 let canvas
@@ -108,6 +111,7 @@ beforeEach(() => {
 })
 
 afterEach(async () => {
+  workspaceState.seed = 42
   // Let requests under way finish, so that none of them reaches into the next test.
   app.unmount()
   await wait(300)
@@ -216,6 +220,36 @@ describe("Results and what they belong to", () => {
     expect(note(wrapper)).toContain("the data and the treatment changed")
   })
 
+  it("are outdated by another method, but not by naming the one that was used", async () => {
+    const wrapper = await estimated()
+    const choose = async (method) => {
+      wrapper.findComponent(GraphControls).vm.$emit("update:selected-method", method)
+      await flushPromises()
+      return note(wrapper)
+    }
+    // The run left the choice to the app, which took linear regression.
+    expect(await choose("backdoor.linear_regression")).toBe("")
+    expect(await choose("backdoor.propensity_score_matching")).toContain("the estimation method changed")
+    expect(await choose("")).toBe("")
+  })
+
+  it("depend on the seed only where the calculation draws random numbers", async () => {
+    api.runRobustnessDashboard = async () => ({ baseline_estimate: -0.2, baseline_method: "backdoor.linear_regression" })
+    const wrapper = await estimated()
+    wrapper.findComponent(RobustnessDashboard).vm.$emit("run")
+    await wait(300)
+    const shown = () => wrapper.findAll(".outdated-note").map((item) => item.text()).join(" ")
+    expect(wrapper.findComponent(RobustnessDashboard).props("result").baseline_estimate).toBe(-0.2)
+    expect(shown()).toBe("")
+    workspaceState.seed = ""
+    await flushPromises()
+    expect(shown()).toBe("") // a cleared field means the default, 42
+    workspaceState.seed = 7
+    await flushPromises()
+    expect(shown()).toContain("the analysis seed changed")
+    expect(note(wrapper)).toBe("")
+  })
+
   it("does not call a refusal outdated the moment it appears", async () => {
     const wrapper = await mountApp()
     await wait(600)
@@ -250,5 +284,138 @@ describe("The Copilot summary", () => {
     expect(summary).toMatchObject({ edge_count: 2, accept_count: 0, review_count: 1 })
     expect(summary.status_counts).toMatchObject({ supported: 0, rejected: 1, weak: 1 })
     expect(summary.mean_confidence).toBeCloseTo(0.3)
+  })
+})
+
+describe("A question the identification checks reject", () => {
+  const reason = "The graph has no directed path from T to Y."
+  let sent
+
+  async function asked(assessment = {}, refusal = null) {
+    sent = []
+    const answer = async (payload) => {
+      sent.push(payload)
+      if (refusal) {
+        throw Object.assign(new Error("400"), { response: { data: refusal } })
+      }
+      return { estimated_effect: 0, exploratory: Boolean(payload.exploratory), exploratory_reasons: [reason] }
+    }
+    Object.assign(api, {
+      assessQuery: async () => ({ badge: "reject", dag_valid: true, identifiable: true, reasons: [reason], ...assessment }),
+      runInference: answer, runRobustnessDashboard: answer, runWhatIfAnalysis: answer, agentCompareModels: answer,
+    })
+    const wrapper = await mountApp()
+    await wait(600)
+    wrapper.findComponent(GraphControls).vm.$emit("run")
+    await wait(400)
+    return { wrapper, agent: wrapper.findComponent(CausalityAgentPanel), panel: wrapper.findComponent(IdentificationPanel) }
+  }
+
+  it("is not calculated", async () => {
+    const { wrapper, agent } = await asked()
+    expect(sent).toEqual([])
+    expect(agent.props("estimation")).toMatchObject({ status: "blocked", rejected: true, reason })
+    expect(wrapper.findComponent(InferenceResult).props("inferenceResult")).toBeNull()
+  })
+
+  it("is calculated on request and stays marked", async () => {
+    const { wrapper, agent, panel } = await asked()
+    agent.vm.$emit("run-exploratory")
+    await wait(400)
+    expect(sent).toHaveLength(1)
+    expect(sent[0].exploratory).toBe(true)
+    expect(agent.props("estimation")).toMatchObject({ status: "success", exploratory: true, exploratory_reasons: [reason] })
+    expect(wrapper.findComponent(InferenceResult).props("inferenceResponse").exploratory).toBe(true)
+    expect(panel.props("exploratoryAllowed")).toBe(true)
+  })
+
+  it("is blocked again after the question changed", async () => {
+    const { wrapper, agent, panel } = await asked()
+    panel.vm.$emit("update:exploratory-allowed", true)
+    await flushPromises()
+    for (const start of [() => wrapper.findComponent(RobustnessDashboard).vm.$emit("run"), () => agent.vm.$emit("compare-models")]) {
+      start()
+      await wait(300)
+      expect(sent.at(-1).exploratory).toBe(true)
+    }
+    expect(sent).toHaveLength(2)
+    canvas.draw("Z", "Y")
+    await wait(700)
+    expect(panel.props("exploratoryAllowed")).toBe(false)
+    wrapper.findComponent(GraphControls).vm.$emit("run")
+    await wait(400)
+    expect(sent).toHaveLength(2)
+    wrapper.findComponent(RobustnessDashboard).vm.$emit("run")
+    await wait(300)
+    expect(sent.at(-1).exploratory).toBeUndefined()
+  })
+
+  it("cannot be overridden when there is nothing to calculate", async () => {
+    const { agent } = await asked({ dag_valid: false })
+    expect(agent.props("estimation")).toMatchObject({ status: "blocked", rejected: false })
+    agent.vm.$emit("run-exploratory")
+    await wait(400)
+    expect(sent).toEqual([])
+  })
+
+  it("is also blocked when only the server notices", async () => {
+    const { wrapper, agent } = await asked({ badge: "trust", reasons: [] }, {
+      code: "query_rejected", reasons: [reason], error: `${reason} No estimate was calculated.`,
+    })
+    expect(sent).toHaveLength(1)
+    expect(agent.props("estimation")).toMatchObject({ status: "blocked", rejected: true, reason })
+    wrapper.findComponent(RobustnessDashboard).vm.$emit("run")
+    await wait(300)
+    expect(wrapper.text()).toContain("allow exploratory calculations in the Identification panel")
+  })
+})
+
+describe("Exported results", () => {
+  let files
+  const read = (blob) => new Promise((resolve) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result)
+    reader.readAsText(blob)
+  })
+  beforeEach(() => {
+    files = []
+    URL.createObjectURL = (blob) => { files.push(blob); return "blob:x" }
+    URL.revokeObjectURL = () => {}
+    HTMLAnchorElement.prototype.click = () => {}
+  })
+
+  it("say what they answer and whether they are outdated", async () => {
+    api.runRobustnessDashboard = async () => ({
+      baseline_estimate: -0.2, baseline_method: "backdoor.linear_regression", run_id: "run-1", analysis_key: "key-1",
+      sample: { rows: 12, used: 10, excluded: 2, notes: [] }, exploratory: false,
+    })
+    const wrapper = await mountApp()
+    await wait(600)
+    const dashboard = wrapper.findComponent(RobustnessDashboard)
+    dashboard.vm.$emit("run")
+    await wait(300)
+    dashboard.vm.$emit("export-json")
+    const { context, ...result } = JSON.parse(await read(files[0]))
+    expect(context).toEqual({
+      graph_id: 7, data: "as uploaded", graph: ["T->Y", "X->T", "X->Y"], treatment: "T", outcome: "Y",
+      method: "backdoor.linear_regression", analysis_seed: 42, run_id: "run-1", analysis_key: "key-1",
+      rows_used: 10, rows_left_out: 2, exploratory: false, outdated: false, outdated_reasons: [],
+    })
+    expect(result.baseline_estimate).toBe(-0.2)
+
+    canvas.draw("Z", "Y")
+    wrapper.findComponent(GraphControls).vm.$emit("update:selected-treatment", 1)
+    workspaceState.seed = 7
+    await flushPromises()
+    dashboard.vm.$emit("export-json")
+    const later = JSON.parse(await read(files[1])).context
+    // Still the question that was calculated, not the one on the screen.
+    expect(later).toMatchObject({ treatment: "T", graph: context.graph, analysis_seed: 42, outdated: true })
+    expect(later.outdated_reasons).toEqual(["the graph changed", "the treatment changed", "the analysis seed changed"])
+    dashboard.vm.$emit("export-csv")
+    const csv = await read(files[2])
+    expect(csv).toMatch(/context"?,"?treatment"?,"?"?,"?T/)
+    expect(csv).toMatch(/context"?,"?outdated"?,"?"?,"?true/)
+    expect(csv).toContain("the graph changed; the treatment changed; the analysis seed changed")
   })
 })

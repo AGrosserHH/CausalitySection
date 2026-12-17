@@ -27,10 +27,26 @@ class SaveGraphRequestSerializer(serializers.Serializer):
     edges = EdgeInputSerializer(many=True, required=False, default=list)
 
 
-class CausalInferenceRequestSerializer(serializers.Serializer):
+class QueryRequestSerializer(serializers.Serializer):
+    """A question about the effect of one variable on another."""
+
     graph_id = serializers.IntegerField()
     treatment = serializers.IntegerField()
     outcome = serializers.IntegerField()
+    # Calculate although the identification checks reject the question. The answer is then marked.
+    exploratory = serializers.BooleanField(required=False, default=False)
+
+
+class QueryResponseSerializer(serializers.Serializer):
+    """What every estimate says about the rows behind it and about a rejected question."""
+
+    # rows, used, excluded, missing per variable, large_exclusion, notes
+    sample = serializers.DictField(required=False, default=dict)
+    exploratory = serializers.BooleanField(required=False, default=False)
+    exploratory_reasons = serializers.ListField(child=serializers.CharField(), required=False, default=list)
+
+
+class CausalInferenceRequestSerializer(QueryRequestSerializer):
     method_name = serializers.CharField(required=False, allow_blank=True, allow_null=True)
 
 
@@ -51,7 +67,7 @@ class SaveGraphResponseSerializer(serializers.Serializer):
     graph_id = serializers.IntegerField()
 
 
-class CausalInferenceResponseSerializer(serializers.Serializer):
+class CausalInferenceResponseSerializer(QueryResponseSerializer):
     estimated_effect = serializers.FloatField()
     method_name = serializers.CharField()
     graph_image = serializers.CharField()
@@ -114,7 +130,7 @@ class AssessQueryRequestSerializer(serializers.Serializer):
     estimand = serializers.ChoiceField(choices=["ATE", "ATT", "ATC"], default="ATE")
 
 
-class AssessQueryResponseSerializer(serializers.Serializer):
+class AssessQueryResponseSerializer(QueryResponseSerializer):
     identifiable = serializers.BooleanField()
     selected_estimand = serializers.CharField()
     suggested_method = serializers.CharField(allow_blank=True, required=False)
@@ -170,10 +186,7 @@ class OpenAIDraftGraphResponseSerializer(serializers.Serializer):
     summary = serializers.DictField(required=False, default=dict)
 
 
-class RobustnessDashboardRequestSerializer(serializers.Serializer):
-    graph_id = serializers.IntegerField()
-    treatment = serializers.IntegerField()
-    outcome = serializers.IntegerField()
+class RobustnessDashboardRequestSerializer(QueryRequestSerializer):
     estimators = serializers.ListField(
         child=serializers.CharField(),
         required=False,
@@ -198,7 +211,7 @@ class RefutationItemSerializer(serializers.Serializer):
     delta = serializers.FloatField(required=False, allow_null=True)
 
 
-class RobustnessDashboardResponseSerializer(serializers.Serializer):
+class RobustnessDashboardResponseSerializer(QueryResponseSerializer):
     baseline_method = serializers.CharField(required=False, allow_blank=True)
     baseline_estimate = serializers.FloatField(required=False, allow_null=True)
     estimator_comparison = EstimatorComparisonItemSerializer(many=True)
@@ -210,14 +223,12 @@ class RobustnessDashboardResponseSerializer(serializers.Serializer):
     variable_coding = serializers.ListField(child=serializers.DictField(), default=list)
 
 
-class WhatIfRequestSerializer(serializers.Serializer):
-    graph_id = serializers.IntegerField()
-    treatment = serializers.IntegerField()
-    outcome = serializers.IntegerField()
+class WhatIfRequestSerializer(QueryRequestSerializer):
     treatment_value = serializers.FloatField()
 
 
-class WhatIfResponseSerializer(serializers.Serializer):
+class WhatIfResponseSerializer(QueryResponseSerializer):
+    method_name = serializers.CharField(required=False, allow_blank=True, default="")
     baseline_outcome_mean = serializers.FloatField()
     baseline_treatment_mean = serializers.FloatField()
     estimated_ate = serializers.FloatField(required=False, allow_null=True)
@@ -237,6 +248,11 @@ class AttributionItemSerializer(serializers.Serializer):
 
 
 class RootCauseResponseSerializer(serializers.Serializer):
+    # ok, or unavailable with the reason in note
+    status = serializers.CharField(required=False, default="ok")
+    note = serializers.CharField(required=False, allow_blank=True, default="")
+    comparison = serializers.CharField(required=False, allow_blank=True, default="")
+    sample = serializers.DictField(required=False, default=dict)
     anomaly_attribution = AttributionItemSerializer(many=True)
     distribution_change_attribution = AttributionItemSerializer(many=True)
 
@@ -336,14 +352,11 @@ class AgentEstimatePlanResponseSerializer(serializers.Serializer):
     recommended_estimator = serializers.DictField()
 
 
-class AgentCompareModelsRequestSerializer(serializers.Serializer):
-    graph_id = serializers.IntegerField()
-    treatment = serializers.IntegerField()
-    outcome = serializers.IntegerField()
+class AgentCompareModelsRequestSerializer(QueryRequestSerializer):
     method_name = serializers.CharField(required=False, allow_blank=True, allow_null=True, default="")
 
 
-class AgentCompareModelsResponseSerializer(serializers.Serializer):
+class AgentCompareModelsResponseSerializer(QueryResponseSerializer):
     models = serializers.ListField(child=serializers.DictField(), default=list)
     stability = serializers.DictField(required=False, default=dict)
 

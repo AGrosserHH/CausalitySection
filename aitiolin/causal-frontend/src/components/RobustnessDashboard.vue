@@ -8,9 +8,10 @@
         <button type="button" :disabled="!result || running" @click="$emit('export-csv')">Export CSV</button>
       </div>
     </header>
-    <p>Results belong to recorded runs. Re-run after changing the data, graph, treatment or outcome.</p>
+    <p>Results belong to recorded runs. Re-run after changing the data, graph, treatment, outcome or seed.</p>
     <p v-if="running" role="status">Comparing estimators and checking sensitivity. Do not interpret previous results as belonging to this run.</p>
     <template v-if="result && !running">
+      <ResultNotes :result="result" />
       <p class="notice">Identification depends on the proposed graph. Stable estimates and passed checks do not prove causation or exclude unmeasured confounding.</p>
       <div class="summary-grid">
         <article><h4>Baseline method</h4><p>{{ result.baseline_method || 'Not available' }}</p></article>
@@ -54,6 +55,8 @@
           <text x="70" y="22">Adjusted effect (original estimate units)</text>
         </svg>
         <p v-else>No usable sensitivity curve was returned. This is not evidence of robustness.</p>
+        <p v-if="sweep?.summary">{{ sweep.status === 'ok' ? 'Model behind the curve: ' : '' }}{{ sweep.summary }}</p>
+        <p v-if="finite(sweep?.robustness_value) !== null">Robustness value: {{ metric(sweep.robustness_value) }}. At this strength the curve reaches zero.</p>
         <details v-if="result.sensitivity_points?.length"><summary>Exact sensitivity values</summary>
           <div class="table-wrap"><table><caption>Hypothesised strength and adjusted effect</caption><thead><tr><th scope="col">Strength</th><th scope="col">Adjusted effect</th></tr></thead><tbody><tr v-for="(point, index) in result.sensitivity_points" :key="index"><td>{{ metric(point.confounder_strength) }}</td><td>{{ metric(point.adjusted_effect) }}</td></tr></tbody></table></div>
         </details>
@@ -75,7 +78,7 @@
       <details class="secondary-score">
         <summary>Optional composite diagnostic summary</summary>
         <p><strong>{{ scoreLabel }}</strong></p>
-        <p>The average of how closely the estimators agree, the share of refuters that found what they should, and the share of assumed confounder strengths at which the estimate keeps its sign. It is not a confidence level, probability of causal correctness, pass/fail decision or certification.</p>
+        <p>The average of how closely the estimators agree, the share of refuters that found what they should, and the share of assumed confounder strengths at which the estimate keeps its sign. A part that could not be calculated, such as the last one for matching and weighting, is left out. It is not a confidence level, probability of causal correctness, pass/fail decision or certification.</p>
       </details>
     </template>
     <p v-else-if="!running">No diagnostic results yet.</p>
@@ -84,10 +87,12 @@
 <script setup>
 import { computed } from "vue"
 import { evidenceStatus, finite, metric, sweepGeometry } from "../workspace/contracts.mjs"
+import ResultNotes from "./ResultNotes.vue"
 const props = defineProps({ result: { type: Object, default: null }, running: Boolean,
   comparison: { type: Object, default: null } })
 defineEmits(["run", "export-json", "export-csv"])
 const matchedComparison = computed(() => Boolean(props.result?.analysis_key) && props.result.analysis_key === props.comparison?.analysis_key)
+const sweep = computed(() => props.result?.sensitivity?.confounder_sweep)
 const geometry = computed(() => sweepGeometry(props.result?.sensitivity_points || []))
 const codingWarnings = computed(() => (props.result?.variable_coding || []).filter(note => note.severity === "warning"))
 const scoreLabel = computed(() => {

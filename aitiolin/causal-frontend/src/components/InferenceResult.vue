@@ -2,9 +2,10 @@
   <section v-if="hasResult" class="inference-result">
     <header class="result-header">
       <h3>Inference Result</h3>
-      <span v-if="!outdated" class="result-pill">Completed</span>
+      <span v-if="!outdated" class="result-pill">{{ inferenceResponse?.exploratory ? "Exploratory" : "Completed" }}</span>
     </header>
     <OutdatedNote :text="outdated" />
+    <ResultNotes :result="inferenceResponse" />
 
     <div class="result-grid">
       <article class="result-card">
@@ -17,7 +18,7 @@
       </article>
       <article class="result-card">
         <p class="result-label">Interpretation</p>
-        <p class="result-value result-value-small">{{ effectInterpretation }}</p>
+        <p class="result-value result-value-small">{{ inferenceResponse?.exploratory ? "Not interpreted" : effectInterpretation }}</p>
       </article>
     </div>
 
@@ -53,6 +54,7 @@
 <script setup>
 import OutdatedNote from "./OutdatedNote.vue"
 import PrivateGraphImage from "./PrivateGraphImage.vue"
+import ResultNotes from "./ResultNotes.vue"
 import { computed } from "vue"
 
 import { formatEffectValue, interpretEffect, methodLabel as sharedMethodLabel } from "../composables/useInferenceFormatting"

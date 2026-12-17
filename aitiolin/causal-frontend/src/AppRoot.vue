@@ -44,6 +44,7 @@
         @suggest-model="runAgentSuggestModel"
         @adopt-model="adoptAgentModel"
         @run-estimation="runAgentEstimation"
+        @run-exploratory="runExploratoryEstimation"
         @compare-models="runAgentCompareModels"
         @clear="clearAgentResults"
       />
@@ -171,7 +172,11 @@
 
       <details class="flow-details" open>
         <summary>Identification &amp; admissibility</summary>
-        <IdentificationPanel :result="assessmentResult" />
+        <IdentificationPanel
+          :result="assessmentResult"
+          :exploratory-allowed="exploratoryAllowed"
+          @update:exploratory-allowed="allowExploratory"
+        />
         <p v-if="!assessmentResult" class="flow-placeholder">Updates automatically once a graph, treatment, and outcome are set.</p>
       </details>
 
@@ -215,6 +220,7 @@
             <article v-if="whatIfResult" class="assessment-card">
               <h4>What-if result</h4>
               <OutdatedNote :text="outdated.whatIf" />
+              <ResultNotes :result="whatIfResult" />
               <p><strong>Baseline outcome mean:</strong> {{ whatIfResult.baseline_outcome_mean }}</p>
               <p><strong>Baseline treatment mean:</strong> {{ whatIfResult.baseline_treatment_mean }}</p>
               <p><strong>Estimated ATE:</strong> {{ whatIfResult.estimated_ate ?? 'n/a' }}</p>
@@ -225,13 +231,15 @@
             <article v-if="rootCauseResult" class="assessment-card">
               <h4>Anomaly attribution</h4>
               <OutdatedNote :text="outdated.rootCause" />
+              <ResultNotes :result="rootCauseResult" />
+              <p v-if="rootCauseResult.note" class="root-cause-note">{{ rootCauseResult.status === 'unavailable' ? 'Not available. ' : '' }}{{ rootCauseResult.note }}</p>
               <p class="root-cause-note">{{ rootCauseResult.anomaly_attribution?.[0]?.details }}</p>
               <ul class="compact-list">
                 <li v-for="item in rootCauseResult.anomaly_attribution || []" :key="`an-${item.variable}`">{{ item.variable }} | {{ Number(item.score).toFixed(3) }}</li>
               </ul>
             </article>
 
-            <article v-if="rootCauseResult" class="assessment-card">
+            <article v-if="rootCauseResult && rootCauseResult.status !== 'unavailable'" class="assessment-card">
               <h4>Change between the halves of the file</h4>
               <OutdatedNote :text="outdated.rootCause" />
               <p class="root-cause-note">{{ rootCauseResult.distribution_change_attribution?.[0]?.details }}</p>
@@ -280,7 +288,7 @@
 
 <script setup>
 import WorkspacePanel from "./components/WorkspacePanel.vue"
-import { workspaceState } from "./workspace/client.js"
+import { DEFAULT_SEED, workspaceState } from "./workspace/client.js"
 import { computed, nextTick, onUnmounted, ref, watch } from "vue"
 
 import CausalityAgentPanel from "./components/CausalityAgentPanel.vue"
@@ -292,10 +300,12 @@ import GraphCopilotPanel from "./components/GraphCopilotPanel.vue"
 import IdentificationPanel from "./components/IdentificationPanel.vue"
 import InferenceResult from "./components/InferenceResult.vue"
 import OutdatedNote from "./components/OutdatedNote.vue"
+import ResultNotes from "./components/ResultNotes.vue"
 import RobustnessDashboard from "./components/RobustnessDashboard.vue"
 import TimeSeriesPanel from "./components/TimeSeriesPanel.vue"
 import { createGraphStateSignature } from "./composables/useGraphCanvas"
 import { useCausalApi } from "./composables/useCausalApi"
+import { contextRows, resultContext } from "./workspace/exportContext"
 import { edgeStructure, outdatedText } from "./workspace/freshness"
 
 const {
@@ -378,12 +388,19 @@ const modelEdges = computed(() => {
   return edgeStructure((timeSeriesPreviewSnapshot.value || graphCanvasRef.value?.serializeGraph())?.edges || [])
 })
 
+// A cleared seed field leaves the choice to the server, which takes the default.
+function usedSeed() {
+  return String(workspaceState.seed === "" ? DEFAULT_SEED : workspaceState.seed ?? DEFAULT_SEED)
+}
+
 function currentInputs() {
   return {
     data: `${graphId.value}:${dataVersion.value}`,
     graph: modelEdges.value,
     treatment: String(selectedTreatment.value || ""),
     outcome: String(selectedOutcome.value || ""),
+    method: selectedMethod.value || "",
+    seed: usedSeed(),
     interventionValue: String(whatIfTreatmentValue.value),
     settings: JSON.stringify(timeSeriesConfig.value),
   }
@@ -392,15 +409,57 @@ function currentInputs() {
 // What the next request is about. Taken before it is sent, with the graph the server has: an
 // edge drawn while the answer is on its way is not part of that answer.
 function requestInputs(...names) {
-  return pickInputs({ ...currentInputs(), graph: lastPersistedGraph.value.edges ?? modelEdges.value }, names)
+  // Only the named inputs can make the result outdated. The seed is kept for every export.
+  return {
+    ...pickInputs({ ...currentInputs(), graph: lastPersistedGraph.value.edges ?? modelEdges.value }, names),
+    usedSeed: usedSeed(),
+  }
 }
 
 function pickInputs(inputs, names) {
   return Object.fromEntries(names.map((name) => [name, inputs[name]]))
 }
 
+const resultNames = ref({})
+
 function rememberInputs(result, inputs) {
   resultInputs.value = { ...resultInputs.value, [result]: inputs }
+  // As they are called now: cleaning can remove a variable, but not from an older result.
+  resultNames.value = {
+    ...resultNames.value,
+    [result]: { treatment: variableNameById(inputs.treatment), outcome: variableNameById(inputs.outcome) },
+  }
+}
+
+function contextOf(result, response) {
+  return resultContext({
+    inputs: resultInputs.value[result], names: resultNames.value[result], response, current: currentInputs(),
+  })
+}
+
+// The question for which calculations were allowed although the identification checks reject it.
+// Another treatment, outcome, graph or dataset is another question and is blocked again.
+const exploratoryQuestion = ref("")
+
+function currentQuestion() {
+  return JSON.stringify(pickInputs(currentInputs(), ["data", "graph", "treatment", "outcome"]))
+}
+
+const exploratoryAllowed = computed(() => exploratoryQuestion.value === currentQuestion())
+
+function allowExploratory(allowed) {
+  exploratoryQuestion.value = allowed ? currentQuestion() : ""
+}
+
+function exploratoryFlag() {
+  return exploratoryAllowed.value ? { exploratory: true } : {}
+}
+
+function analysisError(error, fallback) {
+  const message = getErrorMessage(error, fallback)
+  return error?.response?.data?.code === "query_rejected"
+    ? `${message} To calculate it anyway, allow exploratory calculations in the Identification panel.`
+    : message
 }
 
 const outdated = computed(() => {
@@ -788,6 +847,7 @@ async function handleFileUpload(file) {
     datasetName.value = responseData.graph_name || file.name
     dataVersion.value = ""
     resultInputs.value = {}
+    resultNames.value = {}
     datasetPreviewRows.value = Array.isArray(responseData.preview) ? responseData.preview : []
     selectedTreatment.value = ""
     selectedOutcome.value = ""
@@ -1418,7 +1478,7 @@ async function runRobustness() {
     return
   }
 
-  const inputs = requestInputs("data", "graph", "treatment", "outcome")
+  const inputs = requestInputs("data", "graph", "treatment", "outcome", "seed")
   robustnessRunning.value = true
   setStatus("Robustness analysis is running - comparing estimators and applying refuters. This can take a minute.")
   try {
@@ -1426,11 +1486,12 @@ async function runRobustness() {
       graph_id: graphId.value,
       treatment: selectedTreatment.value,
       outcome: selectedOutcome.value,
+      ...exploratoryFlag(),
     })
     rememberInputs("robustness", inputs)
     setStatus("Robustness analysis finished. Review refutations, model comparisons, assumptions and the sensitivity curve.")
   } catch (error) {
-    setStatus(getErrorMessage(error, "Failed to run robustness checks."), "error")
+    setStatus(analysisError(error, "Failed to run robustness checks."), "error")
   } finally {
     robustnessRunning.value = false
   }
@@ -1454,11 +1515,12 @@ async function runWhatIf() {
       treatment: selectedTreatment.value,
       outcome: selectedOutcome.value,
       treatment_value: Number(whatIfTreatmentValue.value),
+      ...exploratoryFlag(),
     })
     rememberInputs("whatIf", inputs)
     clearStatus()
   } catch (error) {
-    setStatus(getErrorMessage(error, "Failed to run what-if analysis."), "error")
+    setStatus(analysisError(error, "Failed to run what-if analysis."), "error")
   }
 }
 
@@ -1606,12 +1668,13 @@ function exportRobustness(format) {
   }
 
   const stamp = new Date().toISOString().replace(/[:.]/g, "-")
+  const context = contextOf("robustness", robustnessResult.value)
   if (format === "json") {
-    downloadTextFile(JSON.stringify(robustnessResult.value, null, 2), `robustness-dashboard-${stamp}.json`, "application/json")
+    downloadTextFile(JSON.stringify({ context, ...robustnessResult.value }, null, 2), `robustness-dashboard-${stamp}.json`, "application/json")
     return
   }
 
-  const rows = []
+  const rows = contextRows("context", context, ["section", "key", "status", "value", "details"])
   for (const item of robustnessResult.value.estimator_comparison || []) {
     rows.push({
       section: "estimator_comparison",
@@ -1653,8 +1716,8 @@ function exportRobustness(format) {
 
 function exportCounterfactual(format) {
   const payload = {
-    what_if: whatIfResult.value,
-    root_cause: rootCauseResult.value,
+    what_if: whatIfResult.value && { context: contextOf("whatIf", whatIfResult.value), ...whatIfResult.value },
+    root_cause: rootCauseResult.value && { context: contextOf("rootCause", rootCauseResult.value), ...rootCauseResult.value },
   }
   if (!payload.what_if && !payload.root_cause) {
     return
@@ -1667,12 +1730,20 @@ function exportCounterfactual(format) {
   }
 
   const rows = []
+  const columns = ["section", "key", "value", "details"]
   if (payload.what_if) {
     rows.push(
+      ...contextRows("what_if_context", payload.what_if.context, columns),
       { section: "what_if", key: "baseline_outcome_mean", value: payload.what_if.baseline_outcome_mean, details: "" },
       { section: "what_if", key: "baseline_treatment_mean", value: payload.what_if.baseline_treatment_mean, details: "" },
       { section: "what_if", key: "estimated_ate", value: payload.what_if.estimated_ate ?? "", details: payload.what_if.note || "" },
       { section: "what_if", key: "counterfactual_outcome_mean", value: payload.what_if.counterfactual_outcome_mean ?? "", details: "" },
+    )
+  }
+  if (payload.root_cause) {
+    rows.push(
+      ...contextRows("root_cause_context", payload.root_cause.context, columns),
+      { section: "root_cause", key: "status", value: payload.root_cause.status || "ok", details: payload.root_cause.note || "" },
     )
   }
   for (const item of payload.root_cause?.anomaly_attribution || []) {
@@ -1718,6 +1789,7 @@ async function runAgentCompareModels() {
         graph_id: Number(graphId.value),
         treatment: Number(treatmentId),
         outcome: Number(outcomeId),
+        ...exploratoryFlag(),
       }
       if (selectedMethod.value) {
         payload.method_name = selectedMethod.value
@@ -1726,7 +1798,8 @@ async function runAgentCompareModels() {
         ...requestInputs("data", "graph", "treatment", "outcome"), treatment: String(treatmentId), outcome: String(outcomeId),
       }
       agentComparisonResult.value = await agentCompareModels(payload)
-      rememberInputs("comparison", inputs)
+      const usedMethod = (agentComparisonResult.value?.models || []).find((model) => model.method_name)?.method_name
+      rememberInputs("comparison", { ...inputs, method: payload.method_name || usedMethod || "" })
       const verdict = agentComparisonResult.value?.stability?.verdict || "unknown"
       const verdictText = {
         stable: "the estimate is stable across the competing graph structures",
@@ -1739,7 +1812,7 @@ async function runAgentCompareModels() {
         verdict === "unstable" ? "error" : "success",
       )
     } catch (error) {
-      setStatus(getErrorMessage(error, "Model comparison failed."), "error")
+      setStatus(analysisError(error, "Model comparison failed."), "error")
     }
   })
 }
@@ -1765,11 +1838,24 @@ async function runAgentEstimation() {
   await computeInference()
 }
 
-function blockEstimation(reason, hints = []) {
-  estimationOutcome.value = { status: "blocked", reason, hints }
+function blockEstimation(reason, hints = [], rejected = false) {
+  estimationOutcome.value = { status: "blocked", reason, hints, rejected }
   // Often blocked before anything was saved, so this is about the canvas as it is.
   rememberInputs("estimation", pickInputs(currentInputs(), ["data", "graph", "treatment", "outcome"]))
   setStatus(reason, "error")
+}
+
+function rejectEstimation(reasons) {
+  blockEstimation(reasons.join(" ") || "The identification checks reject this question.", [
+    "Nothing was calculated, because the number would not be the effect you are asking about.",
+    "Correct the graph, or choose another treatment, outcome or adjustment.",
+    "You can calculate it all the same. The result is then marked as exploratory.",
+  ], true)
+}
+
+function runExploratoryEstimation() {
+  allowExploratory(true)
+  return computeInference()
 }
 
 async function computeInference() {
@@ -1835,13 +1921,24 @@ async function computeInference() {
     }
 
     if (assessment.badge === "reject") {
-      setStatus(`${assessment.reasons?.[0] || "Identification checks rejected this query."} Running inference anyway.`, "error")
+      // Nothing can be calculated from a cyclic graph or an effect that is not identified.
+      if (!assessment.dag_valid || !assessment.identifiable) {
+        blockEstimation((assessment.reasons || []).join(" ") || "Identification failed.", [
+          "Open the Identification panel for the failing checks.",
+        ])
+        return
+      }
+      if (!exploratoryAllowed.value) {
+        rejectEstimation(assessment.reasons || [])
+        return
+      }
     }
 
     const payload = {
       graph_id: Number(graphId.value),
       treatment: Number(selectedTreatment.value),
       outcome: Number(selectedOutcome.value),
+      ...exploratoryFlag(),
     }
     if (selectedMethod.value) {
       payload.method_name = selectedMethod.value
@@ -1852,8 +1949,10 @@ async function computeInference() {
 
     const inputs = requestInputs("data", "graph", "treatment", "outcome")
     const responseData = await runInference(payload)
-    rememberInputs("inference", inputs)
-    rememberInputs("estimation", inputs)
+    // With the method that was used, also where the choice was left to the app.
+    const answered = { ...inputs, method: responseData.method_name || payload.method_name || "" }
+    rememberInputs("inference", answered)
+    rememberInputs("estimation", answered)
     inferenceResponse.value = responseData
     inferenceResult.value = responseData.estimated_effect ?? "N/A"
     causalGraphImageUrl.value = responseData.graph_image ?? ""
@@ -1864,17 +1963,23 @@ async function computeInference() {
       treatmentName: variableNameById(selectedTreatment.value),
       outcomeName: variableNameById(selectedOutcome.value),
       adjustmentSet: assessment.adjustment_set || [],
-      warning:
-        assessment.badge === "reject"
-          ? assessment.reasons?.[0] || "Identification checks rejected this query; interpret with caution."
-          : "",
+      sample: responseData.sample,
+      exploratory: responseData.exploratory,
+      exploratory_reasons: responseData.exploratory_reasons,
     }
-    if (assessment.badge !== "reject") {
-      setStatus("Analysis completed. Review the inference and robustness panels.")
-    }
+    setStatus(
+      responseData.exploratory
+        ? "Exploratory calculation completed. The identification checks reject this question, so do not read the number as a causal effect."
+        : "Analysis completed. Review the inference and robustness panels.",
+      responseData.exploratory ? "error" : "success",
+    )
     await nextTick()
     document.getElementById("inference-result-anchor")?.scrollIntoView({ behavior: "smooth", block: "start" })
   } catch (error) {
+    if (error?.response?.data?.code === "query_rejected") {
+      rejectEstimation(error.response.data.reasons || [])
+      return
+    }
     blockEstimation(getErrorMessage(error, "Causal inference failed."), [
       "The backend rejected this run - the message above states the exact cause.",
       "Common fixes: remove graph cycles, ensure the treatment varies in the data, or pick a different estimation method.",

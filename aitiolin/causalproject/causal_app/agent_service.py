@@ -21,7 +21,10 @@ from .services import (
     build_dot_graph,
     derive_graph_hypotheses,
     get_causal_model_class,
+    adjustment_variables,
+    prepare_query_data,
     preprocess_data_frame_for_causal,
+    rejection_reasons,
     summarize_graph_copilot,
     suppress_numeric_estimation_warnings,
     verify_proposed_edges,
@@ -440,17 +443,20 @@ def suggest_cleaning_plan(profile: dict[str, Any]) -> list[dict[str, Any]]:
         if inferred == "datetime":
             # No suggestion: a made-up date would put an observation in a period it was not made in.
             continue
-        if inferred in {"numeric", "mixed"}:
+        # Skipped for the treatment and the outcome, the rows are left out instead, which is better.
+        advice = " Skip this if it will be your treatment or outcome: rows without one are then left out of the estimate."
+        two_values = inferred == "boolean" or column_profile.get("unique_count") == 2
+        if inferred in {"numeric", "mixed"} and not two_values:
             add_step(
                 "impute_missing", name, {"strategy": "median"},
-                f"Fill {column_profile['missing_count']} missing value(s) in '{name}' with the median.",
+                f"Fill {column_profile['missing_count']} missing value(s) in '{name}' with the median.{advice}",
                 "info", "accept",
             )
         else:
             add_step(
                 "impute_missing", name, {"strategy": "mode"},
-                f"Fill {column_profile['missing_count']} missing value(s) in '{name}' with the most frequent value.",
-                "info", "accept" if inferred == "boolean" else "review",
+                f"Fill {column_profile['missing_count']} missing value(s) in '{name}' with the most frequent value.{advice}",
+                "info", "accept" if two_values else "review",
             )
 
     return steps
@@ -563,7 +569,13 @@ def apply_cleaning_plan(
                 else:
                     series = cleaned[column]
                     strategy = str(params.get("strategy", "median"))
-                    if strategy == "median" or pd.api.types.is_numeric_dtype(series):
+                    if strategy == "mode" and pd.api.types.is_numeric_dtype(series) and series.notna().any():
+                        # The median of 0 and 1 can be 0.5, a value the column never takes.
+                        fill_value = series.mode().iloc[0]
+                        filled = int(series.isna().sum())
+                        cleaned[column] = series.fillna(fill_value)
+                        detail = f"Imputed {filled} value(s) in '{column}' with the most frequent value {fill_value:g}."
+                    elif strategy == "median" or pd.api.types.is_numeric_dtype(series):
                         numeric = read_numbers(series).values
                         if not numeric.notna().any():
                             # True and False count as 1 and 0, as in plans recorded before the
@@ -841,6 +853,8 @@ def check_identifiability(
         "adjustment_set": [],
         "iv_candidates": [],
         "note": "",
+        # Why no estimate should be calculated although the formula for it is known.
+        "rejected": [],
     }
 
     if not edge_list:
@@ -882,11 +896,16 @@ def check_identifiability(
     result["identifiable"] = True
     try:
         # Sorted, so the same graph always reports its sets in the same order.
-        result["adjustment_set"] = sorted(identified.get_backdoor_variables() or [])
+        result["adjustment_set"] = adjustment_variables(identified)
         result["iv_candidates"] = sorted(identified.get_instrumental_variables() or [])
     except Exception:
         pass
     result["note"] = "Effect is identifiable from the proposed graph."
+    result["rejected"] = rejection_reasons(
+        data_frame, directed_graph, treatment_name, outcome_name, result["adjustment_set"]
+    )
+    if result["rejected"]:
+        result["note"] = " ".join(result["rejected"])
     return result
 
 
@@ -959,7 +978,6 @@ def suggest_causal_model(
         )
         reasoning = " ".join(reasoning_sentences)
 
-    processed = preprocess_data_frame_for_causal(data_frame)
     # The verifier encodes the frame itself; the frame as loaded lets it report real coverage.
     verified_edges = verify_proposed_edges(data_frame, proposed_edges)
     variable_names = [str(name) for name in data_frame.columns]
@@ -984,6 +1002,11 @@ def suggest_causal_model(
     }
     recommended_estimator: dict[str, Any] = {}
     if treatment_name and outcome_name and treatment_name != outcome_name:
+        try:
+            _usable, processed, _sample = prepare_query_data(data_frame, (treatment_name, outcome_name))
+        except ValueError:
+            # No row has both. The check below then says what is wrong with each of them.
+            processed = preprocess_data_frame_for_causal(data_frame)
         identification = check_identifiability(processed, edge_list, treatment_name, outcome_name)
         recommended_estimator = recommend_estimator(
             processed, treatment_name, identification.get("adjustment_set", [])
@@ -1078,7 +1101,8 @@ def _largest_standard_error(
 
     errors = [
         compute_confounder_sensitivity_sweep(
-            data_frame, treatment_name, outcome_name, entry["adjustment_set"], entry["estimated_effect"]
+            data_frame, treatment_name, outcome_name, entry["adjustment_set"], entry["estimated_effect"],
+            effect_modifiers=entry.get("effect_modifiers"),
         )["standard_error"]
         for entry in models if entry["estimated_effect"] is not None
     ]
@@ -1122,6 +1146,7 @@ def compare_model_variants(
             entry["estimated_effect"] = float(result["estimated_effect"])
             entry["method_name"] = result["method_name"]
             entry["adjustment_set"] = sorted(result.get("adjustment_set") or [])
+            entry["effect_modifiers"] = sorted(result.get("effect_modifiers") or [])
         except Exception as exc:
             entry["error"] = str(exc)
         models.append(entry)

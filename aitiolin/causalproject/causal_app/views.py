@@ -1,6 +1,8 @@
 from .workspace.llm import ConsentRequired, llm_configured, llm_problem
 import logging
+import math
 import os
+import re
 
 import networkx as nx
 import pandas as pd
@@ -71,7 +73,12 @@ from .services import (
     get_causal_model_class,
     generate_graph_image,
     judge_refutations,
-    preprocess_data_frame_for_causal,
+    adjustment_variables,
+    identify_query,
+    outcome_causes_beside,
+    prepare_query_data,
+    rejection_reasons,
+    select_baseline,
     run_estimator_comparison,
     run_refutations_and_sensitivity,
     select_estimation_method,
@@ -116,6 +123,38 @@ def _read_effective_dataframe(graph):
 
 
 CYCLE_MESSAGE = "The causal graph contains cycles (must be a DAG)."
+
+
+def _query_rows(graph, raw_data_frame, *names):
+    """The rows that have a value for the variables asked about: (as loaded, as numbers, what was
+    left out, error response)."""
+    try:
+        usable, data_frame, sample = prepare_query_data(raw_data_frame, names)
+    except ValueError as exc:
+        return None, None, None, Response({"error": str(exc)}, status=400)
+    for step in graph.cleaning_plan or []:
+        filled = re.match(r"Imputed (\d+) value", str(step.get("detail") or ""))
+        if step.get("column") in names and filled and int(filled[1]):
+            sample["notes"].append(
+                f"{filled[1]} missing values of {step['column']} were filled in by a cleaning step and count as observed. "
+                "Filled values of a treatment or outcome pull the estimate towards zero; without that step these rows "
+                "would be left out."
+            )
+    return usable, data_frame, sample, None
+
+
+def _rejected(serializer, reasons):
+    """The answer to a question the identification checks reject, unless it was asked as exploratory."""
+    if not reasons or serializer.validated_data.get("exploratory"):
+        return None
+    return Response(
+        {
+            "error": " ".join(reasons) + " No estimate was calculated.",
+            "code": "query_rejected",
+            "reasons": reasons,
+        },
+        status=400,
+    )
 
 
 def _roles_problem(treatment_name, outcome_name):
@@ -342,15 +381,16 @@ def causal_inference(request):
             status=400,
         )
 
-    raw_data_frame = data_frame
-    data_frame = preprocess_data_frame_for_causal(data_frame)
-
     treatment_name = treatment_var.name
     outcome_name = outcome_var.name
 
     problem = _roles_problem(treatment_name, outcome_name)
     if problem:
         return Response({"error": problem}, status=400)
+
+    raw_data_frame, data_frame, sample, error_response = _query_rows(graph, data_frame, treatment_name, outcome_name)
+    if error_response is not None:
+        return error_response
 
     if treatment_name not in data_frame.columns or outcome_name not in data_frame.columns:
         return Response(
@@ -390,12 +430,20 @@ def causal_inference(request):
         )
 
     try:
+        identified = identify_query(data_frame, treatment_name, outcome_name, dot_graph)
+        reasons = rejection_reasons(
+            data_frame, directed_graph, treatment_name, outcome_name, adjustment_variables(identified["estimand"])
+        )
+        error_response = _rejected(serializer, reasons)
+        if error_response is not None:
+            return error_response
         inference_result = estimate_effect(
             data_frame,
             treatment_name,
             outcome_name,
             dot_graph,
             requested_method,
+            identified=identified,
         )
         graph_image_url = generate_graph_image(
             int(graph_id), directed_graph, treatment_name, outcome_name
@@ -420,6 +468,9 @@ def causal_inference(request):
         "variable_coding": variable_coding_notes(
             raw_data_frame, data_frame, treatment_name, outcome_name, other_names=list(node_names)
         ),
+        "sample": sample,
+        "exploratory": bool(reasons),
+        "exploratory_reasons": reasons,
     }
     response_serializer = CausalInferenceResponseSerializer(data=response_payload)
     response_serializer.is_valid(raise_exception=True)
@@ -605,7 +656,9 @@ def assess_query(request):
     if problem:
         return Response({"error": problem}, status=400)
 
-    data_frame = preprocess_data_frame_for_causal(data_frame)
+    _raw, data_frame, sample, error_response = _query_rows(graph, data_frame, treatment_var.name, outcome_var.name)
+    if error_response is not None:
+        return error_response
 
     edges = CausalEdge.objects.filter(graph_id=graph_id)
     if not edges.exists():
@@ -634,6 +687,7 @@ def assess_query(request):
             "reasons": ["Identification failed because the graph is not a DAG."],
             "dag_valid": False,
             "sample_size": int(len(data_frame.index)),
+            "sample": sample,
             "treatment_variation": None,
             "outcome_variation": None,
             "graph_issues": ["Graph contains a directed cycle."],
@@ -681,6 +735,7 @@ def assess_query(request):
             "reasons": ["Identification failed."],
             "dag_valid": True,
             "sample_size": int(len(data_frame.index)),
+            "sample": sample,
             "treatment_variation": None,
             "outcome_variation": None,
             "graph_issues": [],
@@ -704,15 +759,12 @@ def assess_query(request):
 
         overlap = assess_overlap(data_frame, treatment_var.name, adjustment_set)
 
-        if not nx.has_path(directed_graph, treatment_var.name, outcome_var.name):
+        rejected = rejection_reasons(
+            data_frame, directed_graph, treatment_var.name, outcome_var.name, adjustment_set, overlap
+        )
+        if rejected:
             badge = "reject"
-            reasons = [
-                f"The graph has no directed path from {treatment_var.name} to {outcome_var.name}. It states that "
-                "there is no effect, so an estimate of zero comes from the graph and not from the data."
-            ]
-        elif overlap["status"] == "none":
-            badge = "reject"
-            reasons = ["Overlap check failed.", *overlap["warnings"]]
+            reasons = rejected
         elif not admissibility_summary["adjustment_valid"]:
             badge = "caution"
             reasons = [
@@ -738,6 +790,20 @@ def assess_query(request):
                 "The graph draws no common cause of treatment and outcome, so nothing is adjusted "
                 "for. The estimate is causal only if no such cause was left out."
             ]
+        # Not a reason to reject anything; a rejected question has it in the checklist.
+        if sample["large_exclusion"] and badge != "reject":
+            if badge == "trust":
+                badge = "caution"
+                reasons = ["The effect is identified under the graph, but many rows could not be used."]
+            reasons = [*reasons, sample["notes"][0]]
+        checklist = [
+            *admissibility_summary["admissibility_checklist"],
+            {
+                "label": "Treatment and outcome observed",
+                "status": "warn" if sample["excluded"] else "pass",
+                "details": sample["notes"][0] if sample["excluded"] else "Every row has a value for both.",
+            },
+        ]
 
         response_payload = {
             "identifiable": True,
@@ -762,7 +828,8 @@ def assess_query(request):
             "causal_paths": admissibility_summary["causal_paths"],
             "open_backdoor_paths": admissibility_summary["open_backdoor_paths"],
             "blocked_paths": admissibility_summary["blocked_paths"],
-            "admissibility_checklist": admissibility_summary["admissibility_checklist"],
+            "admissibility_checklist": checklist,
+            "sample": sample,
         }
 
     response_serializer = AssessQueryResponseSerializer(data=response_payload)
@@ -780,16 +847,13 @@ def _load_graph_dataset_and_nodes(graph_id: int):
     if error_response is not None:
         return None, None, None, error_response
 
-    data_frame = preprocess_data_frame_for_causal(raw_data_frame)
-
     edges = CausalEdge.objects.filter(graph_id=graph_id)
     if not edges.exists():
         return None, None, None, Response({"error": "No causal graph found for the given graph_id."}, status=404)
 
     edge_list = [(edge.source.name, edge.target.name) for edge in edges]
     dot_graph, directed_graph, node_names = build_dot_graph(edge_list)
-    # The frame as loaded goes along so callers can report how text columns were coded.
-    return graph, data_frame, (dot_graph, directed_graph, node_names, raw_data_frame), None
+    return graph, raw_data_frame, (dot_graph, directed_graph, node_names), None
 
 
 def _query_error(directed_graph, node_names, treatment_name, outcome_name):
@@ -813,10 +877,10 @@ def robustness_dashboard(request):
     outcome_id = serializer.validated_data["outcome"]
     requested_estimators = serializer.validated_data.get("estimators") or []
 
-    graph, data_frame, graph_data, error_response = _load_graph_dataset_and_nodes(graph_id)
+    graph, loaded_frame, graph_data, error_response = _load_graph_dataset_and_nodes(graph_id)
     if error_response is not None:
         return error_response
-    dot_graph, directed_graph, node_names, raw_data_frame = graph_data
+    dot_graph, directed_graph, node_names = graph_data
 
     try:
         treatment_var = Variable.objects.get(id=treatment_id, graph=graph)
@@ -825,6 +889,12 @@ def robustness_dashboard(request):
         return Response({"error": "Treatment or outcome variable was not found in the graph."}, status=400)
 
     error_response = _query_error(directed_graph, node_names, treatment_var.name, outcome_var.name)
+    if error_response is not None:
+        return error_response
+
+    raw_data_frame, data_frame, sample, error_response = _query_rows(
+        graph, loaded_frame, treatment_var.name, outcome_var.name
+    )
     if error_response is not None:
         return error_response
 
@@ -844,6 +914,12 @@ def robustness_dashboard(request):
     if identified_estimand is None:
         return Response({"error": "Causal effect not identifiable for this query."}, status=400)
 
+    adjustment_set = adjustment_variables(identified_estimand)
+    reasons = rejection_reasons(data_frame, directed_graph, treatment_var.name, outcome_var.name, adjustment_set)
+    error_response = _rejected(serializer, reasons)
+    if error_response is not None:
+        return error_response
+
     method_names = requested_estimators or [
         "backdoor.linear_regression",
         "backdoor.propensity_score_matching",
@@ -856,7 +932,7 @@ def robustness_dashboard(request):
     estimator_comparison = run_estimator_comparison(
         model, identified_estimand, method_names, treatment_name=treatment_var.name, treatment_values=treatment_values,
     )
-    successful = next((item for item in estimator_comparison if not item.get("error")), None)
+    successful = select_baseline(estimator_comparison)
     baseline_method = successful["method_name"] if successful else ""
 
     baseline_estimate = None
@@ -868,6 +944,8 @@ def robustness_dashboard(request):
             if baseline_value is None:
                 baseline_value = getattr(baseline_estimate, "estimate", None)
             baseline_value = float(baseline_value) if baseline_value is not None else None
+            if baseline_value is None or not math.isfinite(baseline_value):
+                raise ValueError("The baseline estimate is not a finite number.")
         except Exception:
             baseline_estimate = None
             baseline_value = None
@@ -880,6 +958,7 @@ def robustness_dashboard(request):
             data_frame=data_frame,
             treatment_name=treatment_var.name,
             outcome_name=outcome_var.name,
+            baseline_method=baseline_method,
         )
     else:
         refutations = {
@@ -892,16 +971,14 @@ def robustness_dashboard(request):
             "partial_r2": {"status": "error", "summary": "No baseline estimate available.", "p_value": None},
         }
 
-    try:
-        adjustment_set = sorted(identified_estimand.get_backdoor_variables() or [])
-    except Exception:
-        adjustment_set = []
     sweep = compute_confounder_sensitivity_sweep(
         data_frame,
         treatment_var.name,
         outcome_var.name,
         adjustment_set,
         baseline_value,
+        effect_modifiers=outcome_causes_beside(model),
+        baseline_method=baseline_method,
     )
     sensitivity["confounder_sweep"] = {
         "status": "ok" if sweep["points"] else "unavailable",
@@ -911,6 +988,8 @@ def robustness_dashboard(request):
         "delta": None,
         "robustness_value": sweep["robustness_value"],
         "t_value": sweep["t_value"],
+        # The one regression behind the curve, the standard error and the robustness value.
+        "model": sweep["model"],
     }
     judge_refutations(refutations, baseline_value, sweep["standard_error"], sweep["unit_standard_error"])
 
@@ -921,6 +1000,7 @@ def robustness_dashboard(request):
         baseline_value,
         sensitivity_points=sweep["points"],
         standard_error=sweep["standard_error"],
+        baseline_method=baseline_method,
     )
 
     response_payload = {
@@ -935,6 +1015,9 @@ def robustness_dashboard(request):
         "variable_coding": variable_coding_notes(
             raw_data_frame, data_frame, treatment_var.name, outcome_var.name, other_names=list(node_names)
         ),
+        "sample": sample,
+        "exploratory": bool(reasons),
+        "exploratory_reasons": reasons,
     }
     response_serializer = RobustnessDashboardResponseSerializer(data=response_payload)
     response_serializer.is_valid(raise_exception=True)
@@ -1002,10 +1085,10 @@ def what_if_analysis(request):
     outcome_id = serializer.validated_data["outcome"]
     treatment_value = serializer.validated_data["treatment_value"]
 
-    graph, data_frame, graph_data, error_response = _load_graph_dataset_and_nodes(graph_id)
+    graph, loaded_frame, graph_data, error_response = _load_graph_dataset_and_nodes(graph_id)
     if error_response is not None:
         return error_response
-    dot_graph, directed_graph, node_names, _raw_data_frame = graph_data
+    dot_graph, directed_graph, node_names = graph_data
 
     try:
         treatment_var = Variable.objects.get(id=treatment_id, graph=graph)
@@ -1017,8 +1100,16 @@ def what_if_analysis(request):
     if error_response is not None:
         return error_response
 
+    _raw, data_frame, sample, error_response = _query_rows(
+        graph, loaded_frame, treatment_var.name, outcome_var.name
+    )
+    if error_response is not None:
+        return error_response
+
     estimated_ate = None
+    method_name = ""
     problem = ""
+    reasons = []
     try:
         model = get_causal_model_class()(
             data=data_frame,
@@ -1028,11 +1119,18 @@ def what_if_analysis(request):
         )
         identified_estimand = model.identify_effect()
         if identified_estimand is not None:
-            method_name = select_estimation_method(identified_estimand, None)
+            reasons = rejection_reasons(
+                data_frame, directed_graph, treatment_var.name, outcome_var.name,
+                adjustment_variables(identified_estimand),
+            )
+            error_response = _rejected(serializer, reasons)
+            if error_response is not None:
+                return error_response
+            method_name = select_estimation_method(identified_estimand, None) or ""
             if method_name:
                 estimate = model.estimate_effect(identified_estimand, method_name=method_name)
                 value = getattr(estimate, "value", None)
-                if value is not None:
+                if value is not None and math.isfinite(float(value)):
                     estimated_ate = float(value)
     except Exception as exc:
         logger.exception("What-if estimation failed")
@@ -1047,6 +1145,9 @@ def what_if_analysis(request):
     )
     if problem:
         response_payload["note"] = f"The effect could not be estimated: {problem}"
+    response_payload.update(
+        method_name=method_name, sample=sample, exploratory=bool(reasons), exploratory_reasons=reasons
+    )
     response_serializer = WhatIfResponseSerializer(data=response_payload)
     response_serializer.is_valid(raise_exception=True)
     return Response(response_serializer.data, status=200)
@@ -1061,7 +1162,7 @@ def root_cause_analysis(request):
     graph_id = serializer.validated_data["graph_id"]
     outcome_id = serializer.validated_data["outcome"]
 
-    graph, data_frame, _graph_data, error_response = _load_graph_dataset_and_nodes(graph_id)
+    graph, loaded_frame, _graph_data, error_response = _load_graph_dataset_and_nodes(graph_id)
     if error_response is not None:
         return error_response
 
@@ -1070,7 +1171,12 @@ def root_cause_analysis(request):
     except Variable.DoesNotExist:
         return Response({"error": "Outcome variable was not found in the graph."}, status=400)
 
-    attributions = compute_root_cause_attributions(data_frame, outcome_var.name)
+    raw_data_frame, data_frame, sample, error_response = _query_rows(graph, loaded_frame, outcome_var.name)
+    if error_response is not None:
+        return error_response
+
+    attributions = compute_root_cause_attributions(data_frame, outcome_var.name, raw_frame=raw_data_frame)
+    attributions["sample"] = sample
     response_serializer = RootCauseResponseSerializer(data=attributions)
     response_serializer.is_valid(raise_exception=True)
     return Response(response_serializer.data, status=200)
@@ -1352,7 +1458,9 @@ def agent_estimate_plan(request):
         return Response({"error": problem}, status=400)
 
     edge_list = [(edge.source.name, edge.target.name) for edge in edges]
-    processed = preprocess_data_frame_for_causal(data_frame)
+    _raw, processed, _sample, error_response = _query_rows(graph, data_frame, treatment_var.name, outcome_var.name)
+    if error_response is not None:
+        return error_response
 
     try:
         identification = check_identifiability(
@@ -1413,13 +1521,22 @@ def agent_compare_models(request):
         return Response({"error": "No causal graph found for the given graph_id."}, status=404)
 
     edge_list = [(edge.source.name, edge.target.name) for edge in edges]
-    _dot_graph, directed_graph, node_names = build_dot_graph(edge_list)
+    dot_graph, directed_graph, node_names = build_dot_graph(edge_list)
     error_response = _query_error(directed_graph, node_names, treatment_var.name, outcome_var.name)
     if error_response is not None:
         return error_response
-    processed = preprocess_data_frame_for_causal(data_frame)
+    _raw, processed, sample, error_response = _query_rows(graph, data_frame, treatment_var.name, outcome_var.name)
+    if error_response is not None:
+        return error_response
 
     try:
+        identified = identify_query(processed, treatment_var.name, outcome_var.name, dot_graph)
+        reasons = rejection_reasons(
+            processed, directed_graph, treatment_var.name, outcome_var.name, adjustment_variables(identified["estimand"])
+        )
+        error_response = _rejected(serializer, reasons)
+        if error_response is not None:
+            return error_response
         result = compare_model_variants(
             processed,
             edge_list,
@@ -1433,6 +1550,7 @@ def agent_compare_models(request):
         logger.exception("Model comparison failed")
         return Response({"error": f"Model comparison failed: {exc}"}, status=400)
 
+    result.update(sample=sample, exploratory=bool(reasons), exploratory_reasons=reasons)
     response_serializer = AgentCompareModelsResponseSerializer(data=result)
     response_serializer.is_valid(raise_exception=True)
     return Response(response_serializer.data, status=200)

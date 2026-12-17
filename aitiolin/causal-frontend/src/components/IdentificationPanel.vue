@@ -35,6 +35,12 @@
       <li v-for="reason in result.reasons" :key="reason">{{ reason }}</li>
     </ul>
 
+    <div v-if="canOverride" class="assessment-card override-card">
+      <p v-if="exploratoryAllowed"><strong>Exploratory calculations are allowed for this question.</strong> Every result is marked. Another treatment, outcome, graph or dataset is blocked again.</p>
+      <p v-else><strong>Estimates are blocked for this question.</strong> You can allow them to explore the data. Every result is then marked as exploratory.</p>
+      <button type="button" class="override-button" @click="$emit('update:exploratory-allowed', !exploratoryAllowed)">{{ exploratoryAllowed ? "Block again" : "Allow exploratory calculations" }}</button>
+    </div>
+
     <div v-if="result.admissibility_checklist?.length" class="assessment-card">
       <h4>Checklist</h4>
       <ul class="checklist">
@@ -112,7 +118,15 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  exploratoryAllowed: {
+    type: Boolean,
+    default: false,
+  },
 })
+defineEmits(["update:exploratory-allowed"])
+
+// Not for a cyclic graph or an effect that is not identified: there is nothing to calculate.
+const canOverride = computed(() => props.result?.badge === "reject" && props.result.dag_valid && props.result.identifiable)
 
 // Not assessed is neither "ok" nor a warning.
 const overlapStatus = computed(() => ({
@@ -145,6 +159,20 @@ function joinList(values) {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.override-card {
+  border-color: #dc2626;
+}
+
+.override-button {
+  margin-top: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background: var(--color-background);
+  color: var(--color-text);
+  cursor: pointer;
 }
 
 .assessment-header {

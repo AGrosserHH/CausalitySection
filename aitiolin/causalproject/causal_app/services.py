@@ -26,6 +26,9 @@ def get_causal_model_class():
     return CausalModel
 
 
+LINEAR_REGRESSION = "backdoor.linear_regression"
+
+
 def suppress_numeric_estimation_warnings(func):
     """Silence numpy/statsmodels RuntimeWarnings raised during estimation.
 
@@ -45,12 +48,17 @@ def suppress_numeric_estimation_warnings(func):
     return wrapper
 
 
-def preprocess_data_frame_for_causal(data_frame: pd.DataFrame, impute: bool = True) -> pd.DataFrame:
+def preprocess_data_frame_for_causal(
+    data_frame: pd.DataFrame, impute: bool = True, required: tuple[str, ...] = ()
+) -> pd.DataFrame:
     """Turn every column into numbers.
 
+    Rows without a value in one of the ``required`` columns are left out, never filled in.
+
     With ``impute`` a missing value is replaced by the column's median, or by its most
-    frequent value for categories and yes/no columns. Without it, missing stays missing,
-    which is what an analysis needs that counts observations, such as the time-series mode.
+    frequent value for categories and columns with two values. Without it, missing stays
+    missing, which is what an analysis needs that counts observations, such as the
+    time-series mode.
     """
     processed = data_frame.copy()
 
@@ -127,6 +135,12 @@ def preprocess_data_frame_for_causal(data_frame: pd.DataFrame, impute: bool = Tr
 
     processed = processed.replace([float("inf"), float("-inf")], np.nan)
 
+    needed = [name for name in required if name in processed.columns]
+    if needed:
+        processed = processed[processed[needed].notna().all(axis=1)]
+
+    # How many values of each column were missing and have been filled in.
+    filled: dict[str, int] = {}
     for column in processed.columns:
         series = processed[column]
         if not pd.api.types.is_numeric_dtype(series):
@@ -137,19 +151,68 @@ def preprocess_data_frame_for_causal(data_frame: pd.DataFrame, impute: bool = Tr
             processed[column] = numeric_series
         elif not numeric_series.notna().any():
             processed[column] = numeric_series.fillna(0.0)
-        elif kinds.get(column) in {"category", "boolean"}:
-            # The median of category codes can fall between two categories. The most
-            # frequent category is a value the column really takes.
-            processed[column] = numeric_series.fillna(float(numeric_series.mode().iloc[0]))
+        elif numeric_series.notna().all():
+            processed[column] = numeric_series
         else:
-            processed[column] = numeric_series.fillna(float(numeric_series.median()))
+            filled[column] = int(numeric_series.isna().sum())
+            if kinds.get(column) in {"category", "boolean"} or numeric_series.nunique() == 2:
+                # The median of category codes, or of 0 and 1, can fall between two of them. The
+                # most frequent value is one the column really takes.
+                processed[column] = numeric_series.fillna(float(numeric_series.mode().iloc[0]))
+            else:
+                processed[column] = numeric_series.fillna(float(numeric_series.median()))
 
     processed.attrs["column_kinds"] = kinds
+    processed.attrs["filled"] = filled
     processed.attrs["reading_notes"] = {name: note for name, note in notes.items() if note}
     return processed
 
 
 CATEGORY_LEVEL_LIMIT = 12
+
+# Leaving out, or filling in, more than this share of the rows is worth a warning. A judgement call.
+MISSING_SHARE_LIMIT = 0.05
+
+
+def prepare_query_data(
+    raw_frame: pd.DataFrame, required: tuple[str, ...]
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
+    """The rows a question about ``required`` (treatment and outcome) can be answered from.
+
+    Returns these rows as loaded, the same rows as numbers, and what was left out. A missing
+    treatment or outcome is never filled in: the median of 0 and 1 is a third treatment value,
+    and any filled value pulls the estimate towards zero. Raises ValueError if no row is left.
+    """
+    encoded = preprocess_data_frame_for_causal(raw_frame, required=required)
+    attrs = dict(encoded.attrs)
+    total, used = len(raw_frame.index), len(encoded.index)
+    names = " and ".join(required)
+    if not used:
+        raise ValueError(f"No row has a usable value of {names}, so there is nothing to analyse.")
+    usable = raw_frame.loc[encoded.index].reset_index(drop=True)
+    encoded = encoded.reset_index(drop=True)
+    encoded.attrs = attrs
+
+    excluded = total - used
+    missing: dict[str, int] = {}
+    if excluded:
+        present = [name for name in dict.fromkeys(required) if name in raw_frame.columns]
+        as_numbers = preprocess_data_frame_for_causal(raw_frame[present], impute=False)
+        missing = {name: int(as_numbers[name].isna().sum()) for name in as_numbers.columns}
+        missing = {name: count for name, count in missing.items() if count}
+    notes = []
+    if excluded:
+        listing = ", ".join(f"{name} in {count}" for name, count in missing.items())
+        notes.append(
+            f"{excluded} of {total} rows ({excluded / total:.1%}) were left out because they have no usable value of "
+            f"{names} ({listing}). The result describes the other {used} rows. It holds for all rows only if the "
+            "missing values have nothing to do with the outcome, apart from what is adjusted for."
+        )
+    sample = {
+        "rows": total, "used": used, "excluded": excluded, "missing": missing, "notes": notes,
+        "large_exclusion": bool(excluded > MISSING_SHARE_LIMIT * total),
+    }
+    return usable, encoded, sample
 
 
 def describe_category_coding(raw: pd.Series, encoded: pd.Series) -> list[dict[str, Any]] | None:
@@ -244,9 +307,16 @@ def variable_coding_notes(
             severity = "warning"
         add(name, role, severity, message, levels)
 
+    filled = encoded_frame.attrs.get("filled", {})
     for name in sorted(set(other_names or []) - {treatment_name, outcome_name}):
         if name in reading_notes:
             add(name, "other", reading_notes[name]["severity"], reading_notes[name]["message"])
+        if filled.get(name):
+            share = filled[name] / max(len(encoded_frame.index), 1)
+            add(name, "other", "warning" if share > MISSING_SHARE_LIMIT else "info", (
+                f"{filled[name]} missing values of {name} ({share:.1%}) were filled in with its middle or most frequent "
+                f"value. Where {name} is adjusted for, the adjustment does not work in these rows."
+            ))
     return notes
 
 
@@ -293,21 +363,63 @@ def select_estimation_method(identified_estimand: Any, requested_method: str | N
     return None
 
 
+def identify_query(data_frame: pd.DataFrame, treatment_name: str, outcome_name: str, dot_graph: str) -> dict[str, Any]:
+    """DoWhy's model and estimand for a query, with the variables the estimate will use."""
+    model = get_causal_model_class()(data=data_frame, treatment=treatment_name, outcome=outcome_name, graph=dot_graph)
+    return {"model": model, "estimand": model.identify_effect()}
+
+
+def adjustment_variables(identified_estimand: Any) -> list[str]:
+    """Sorted, so the same graph always reports its set in the same order."""
+    try:
+        return sorted(identified_estimand.get_backdoor_variables() or [])
+    except Exception:
+        return []
+
+
+def outcome_causes_beside(model: Any) -> list[str]:
+    """Causes of the outcome that are not adjusted for. DoWhy lets the effect vary with them."""
+    try:
+        return sorted(model.get_effect_modifiers() or [])
+    except Exception:
+        return []
+
+
+def rejection_reasons(
+    data_frame: pd.DataFrame,
+    directed_graph: nx.DiGraph,
+    treatment_name: str,
+    outcome_name: str,
+    adjustment_set: list[str],
+    overlap: dict[str, Any] | None = None,
+) -> list[str]:
+    """Why an effect should not be calculated from this graph and these data; empty if nothing speaks
+    against it. The badge of the Identification panel and every estimate use this one rule."""
+    if not nx.has_path(directed_graph, treatment_name, outcome_name):
+        return [
+            f"The graph has no directed path from {treatment_name} to {outcome_name}. It states that "
+            "there is no effect, so an estimate of zero comes from the graph and not from the data."
+        ]
+    overlap = overlap or assess_overlap(data_frame, treatment_name, adjustment_set)
+    if overlap["status"] == "none":
+        return ["Overlap check failed.", *overlap["warnings"]]
+    return []
+
+
 def estimate_effect(
     data_frame: pd.DataFrame,
     treatment_name: str,
     outcome_name: str,
     dot_graph: str,
     requested_method: str | None,
+    identified: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Legacy DoWhy entry point: fail explicitly; never silently switch estimators.
 
     For reviewed encoding, explicit contrasts and uncertainty use the reviewed-comparison path (causal_app.analysis).
     """
-    causal_model_class = get_causal_model_class()
-    model = causal_model_class(data=data_frame, treatment=treatment_name,
-                               outcome=outcome_name, graph=dot_graph)
-    identified_estimand = model.identify_effect()
+    identified = identified or identify_query(data_frame, treatment_name, outcome_name, dot_graph)
+    model, identified_estimand = identified["model"], identified["estimand"]
     if identified_estimand is None:
         raise ValueError("Causal effect not identifiable from the given graph.")
     method_name = select_estimation_method(identified_estimand, requested_method)
@@ -326,12 +438,9 @@ def estimate_effect(
             "No other method or unadjusted mean difference was substituted. "
             "Review encoding, identification and method compatibility."
         ) from exc
-    try:
-        adjustment_set = sorted(identified_estimand.get_backdoor_variables() or [])
-    except Exception:
-        adjustment_set = []
     return {"estimated_effect": float(value), "method_name": method_name,
-            "adjustment_set": adjustment_set, "estimand_string": str(identified_estimand)}
+            "adjustment_set": adjustment_variables(identified_estimand),
+            "effect_modifiers": outcome_causes_beside(model), "estimand_string": str(identified_estimand)}
 
 
 def _layered_positions(graph: nx.DiGraph) -> tuple[dict[str, tuple[float, float]], int, int]:
@@ -1045,11 +1154,12 @@ def run_estimator_comparison(
             value = getattr(estimate, "value", None)
             if value is None:
                 value = getattr(estimate, "estimate", None)
-            value = float(value) if value is not None else None
+            if value is None or np.ndim(value) != 0 or not np.isfinite(float(value)):
+                raise ValueError("The method did not return a finite number.")
             results.append(
                 {
                     "method_name": method_name,
-                    "estimated_effect": value,
+                    "estimated_effect": float(value),
                     "error": "",
                     "status": "ok",
                     "note": "",
@@ -1066,6 +1176,19 @@ def run_estimator_comparison(
                 }
             )
     return results
+
+
+def select_baseline(estimator_comparison: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The first estimator, in the order asked for, that ran and returned a finite number.
+
+    A method that does not fit the treatment has no error message either, so the absence of
+    one does not show that a method worked.
+    """
+    for item in estimator_comparison:
+        value = item.get("estimated_effect")
+        if item.get("status") == "ok" and value is not None and np.isfinite(value):
+            return item
+    return None
 
 
 def _strongest_confounder(
@@ -1091,6 +1214,9 @@ def judge_refutations(
     unit_standard_error: float | None,
 ) -> None:
     """Add to each refutation what it should show and whether it did (``passed``).
+
+    The standard error is that of the linear regression on the same rows. For another baseline,
+    such as matching, it serves as a yardstick for the size of a difference.
 
     That a refuter ran says nothing about the estimate. A placebo treatment and a random
     outcome should have no effect; an added random variable and a smaller sample should leave
@@ -1138,6 +1264,7 @@ def run_refutations_and_sensitivity(
     data_frame: pd.DataFrame | None = None,
     treatment_name: str = "",
     outcome_name: str = "",
+    baseline_method: str = LINEAR_REGRESSION,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     baseline_value = _extract_estimate_value(baseline_estimate)
     refutations: dict[str, dict[str, Any]] = {}
@@ -1180,18 +1307,26 @@ def run_refutations_and_sensitivity(
     # available backdoor variable, and back off to weaker assumed fractions when
     # the benchmark implies an impossible partial R2 (>= 1).
     sensitivity: dict[str, dict[str, Any]] = {}
-    try:
-        backdoor_variables = sorted(identified_estimand.get_backdoor_variables() or [])
-    except Exception:
-        backdoor_variables = []
+    backdoor_variables = adjustment_variables(identified_estimand)
+    other_causes = outcome_causes_beside(model)
 
-    if not backdoor_variables:
+    problem = ""
+    if baseline_method != LINEAR_REGRESSION:
+        problem = f"Partial-R2 sensitivity is defined for a linear regression, and the baseline is {baseline_method}."
+    elif not backdoor_variables:
+        problem = (
+            "Partial-R2 sensitivity needs at least one observed adjustment variable "
+            "to benchmark against; this graph has none."
+        )
+    elif other_causes:
+        problem = (
+            "DoWhy's partial-R2 routine does not support a graph with further causes of the outcome "
+            f"({', '.join(other_causes)}). The confounder sweep answers the same question with the model of the baseline."
+        )
+    if problem:
         sensitivity["partial_r2"] = {
             "status": "unavailable",
-            "summary": (
-                "Partial-R2 sensitivity needs at least one observed adjustment variable "
-                "to benchmark against; this graph has none."
-            ),
+            "summary": problem,
             "p_value": None,
             "estimated_effect": None,
             "delta": None,
@@ -1236,6 +1371,8 @@ def compute_confounder_sensitivity_sweep(
     adjustment_set: list[str],
     baseline_estimate: float | None,
     strengths: tuple[float, ...] = (0.1, 0.2, 0.3, 0.4, 0.5),
+    effect_modifiers: list[str] | None = None,
+    baseline_method: str = LINEAR_REGRESSION,
 ) -> dict[str, Any]:
     """Omitted-variable-bias sensitivity sweep (Cinelli & Hazlett, 2020).
 
@@ -1251,9 +1388,15 @@ def compute_confounder_sensitivity_sweep(
     equals the estimate itself (would bring it to zero). Unlike a fixed formula,
     this is a genuine analysis: it is scale-free and reproduces DoWhy's
     linear-partial-R2 robustness value when that runs.
+
+    Estimate, standard error, curve and robustness value all come from one regression: the one
+    behind the baseline estimate. It includes the treatment, the adjustment set and, as DoWhy
+    does, the products of the treatment with the other causes of the outcome. These are centred,
+    so that the coefficient of the treatment is the average effect. The bias formula belongs to a
+    regression coefficient; for an estimate from matching or weighting there is no curve.
     """
     result: dict[str, Any] = {
-        "points": [], "robustness_value": None, "t_value": None, "note": "",
+        "points": [], "robustness_value": None, "t_value": None, "note": "", "model": None,
         # Of the treatment coefficient, and what it would be for an outcome with residual SD 1.
         "standard_error": None, "unit_standard_error": None,
     }
@@ -1264,13 +1407,21 @@ def compute_confounder_sensitivity_sweep(
     try:
         import statsmodels.api as sm
 
-        columns = [treatment_name] + [name for name in adjustment_set if name in data_frame.columns]
-        frame = data_frame[columns + [outcome_name]].apply(pd.to_numeric, errors="coerce").dropna()
-        if len(frame.index) <= len(columns) + 2:
+        adjusted = [name for name in adjustment_set if name in data_frame.columns]
+        modifiers = [
+            name for name in effect_modifiers or []
+            if name in data_frame.columns and name not in {treatment_name, outcome_name, *adjusted}
+        ]
+        columns = [treatment_name, *adjusted]
+        frame = data_frame[[*columns, *modifiers, outcome_name]].apply(pd.to_numeric, errors="coerce").dropna()
+        if len(frame.index) <= len(columns) + len(modifiers) + 2:
             result["note"] = "Too few complete rows to fit the adjusted regression."
             return result
-        design = sm.add_constant(frame[columns])
-        fit = sm.OLS(frame[outcome_name], design).fit()
+        design = frame[columns].astype(float).copy()
+        for name in modifiers:
+            design[f"{treatment_name} x {name}"] = frame[treatment_name] * (frame[name] - frame[name].mean())
+        fit = sm.OLS(frame[outcome_name], sm.add_constant(design)).fit()
+        coefficient = float(fit.params[treatment_name])
         standard_error = float(fit.bse[treatment_name])
         degrees_of_freedom = float(fit.df_resid)
         t_value = float(fit.tvalues[treatment_name])
@@ -1287,13 +1438,37 @@ def compute_confounder_sensitivity_sweep(
     if np.isfinite(residual_deviation) and residual_deviation > 0:
         result["unit_standard_error"] = standard_error / residual_deviation
 
-    sign = 1.0 if baseline_estimate >= 0 else -1.0
+    if baseline_method != LINEAR_REGRESSION:
+        result["note"] = (
+            f"This analysis is defined for the coefficient of a linear regression, and the baseline estimate comes from "
+            f"{baseline_method}. To see it, ask for {LINEAR_REGRESSION} first."
+        )
+        return result
+    if abs(coefficient - baseline_estimate) > max(0.01 * abs(baseline_estimate), 0.01 * standard_error):
+        result["note"] = (
+            f"The regression gives {coefficient:.4g} and the baseline estimate is {baseline_estimate:.4g}. A curve "
+            "for one of them would not describe the other."
+        )
+        return result
+
+    result["model"] = {
+        "method_name": LINEAR_REGRESSION,
+        "outcome": outcome_name,
+        "treatment": treatment_name,
+        "adjusted_for": adjusted,
+        "effect_varies_with": modifiers,
+        "estimate": coefficient,
+        "standard_error": standard_error,
+        "degrees_of_freedom": degrees_of_freedom,
+        "rows": int(len(frame.index)),
+    }
+    sign = 1.0 if coefficient >= 0 else -1.0
     for strength in strengths:
         bias = standard_error * strength * float(np.sqrt(degrees_of_freedom / (1.0 - strength)))
         result["points"].append(
             {
                 "confounder_strength": float(strength),
-                "adjusted_effect": float(baseline_estimate - sign * bias),
+                "adjusted_effect": float(coefficient - sign * bias),
                 "bias": float(bias),
             }
         )
@@ -1304,8 +1479,11 @@ def compute_confounder_sensitivity_sweep(
     result["robustness_value"] = _robustness_value(f_squared)
     result["t_value"] = t_value
     result["note"] = (
-        "Bias bound for an unobserved confounder explaining the given share of residual "
-        "variance of both treatment and outcome (Cinelli & Hazlett 2020)."
+        f"Linear regression of {outcome_name} on {treatment_name}"
+        + (f", adjusted for {', '.join(adjusted)}" if adjusted else ", adjusted for nothing")
+        + (f", with an effect that may vary with {', '.join(modifiers)}" if modifiers else "")
+        + f": {coefficient:.4g}, standard error {standard_error:.2g}. Bias bound for an unobserved confounder explaining "
+        "the given share of residual variance of both treatment and outcome (Cinelli & Hazlett 2020)."
     )
     return result
 
@@ -1322,12 +1500,14 @@ def summarize_robustness(
     baseline_estimate: float | None,
     sensitivity_points: list[dict[str, Any]] | None = None,
     standard_error: float | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], float]:
+    baseline_method: str = LINEAR_REGRESSION,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], float | None]:
     """Diagnostics and a composite score of what the checks found, not of how many ran.
 
     The score is the mean of up to three shares: how closely the estimators agree, how many
     refuters found what they should, and at how many of the assumed confounder strengths the
-    estimate keeps its sign.
+    estimate keeps its sign. Without a sensitivity curve for the baseline the third is left out,
+    and without a baseline estimate there is no score.
     """
     valid_estimates = [
         float(item["estimated_effect"])
@@ -1386,7 +1566,19 @@ def summarize_robustness(
             }
         )
 
-    if baseline_estimate is not None and standard_error:
+    if baseline_estimate is not None and standard_error and baseline_method != LINEAR_REGRESSION:
+        diagnostics.append(
+            {
+                "label": "Estimate against its standard error",
+                "value": "not assessed",
+                "status": "watch",
+                "details": (
+                    f"{baseline_method} comes without a standard error here. Reviewed comparison reports an interval "
+                    "for the methods that have one."
+                ),
+            }
+        )
+    elif baseline_estimate is not None and standard_error:
         distance = abs(baseline_estimate) / standard_error
         clear = distance >= 2.0
         diagnostics.append(
@@ -1461,7 +1653,9 @@ def summarize_robustness(
         score_parts.append(len(passed) / len(refutations))
     if kept is not None:
         score_parts.append(kept / len(sensitivity_points))
-    robustness_score = round(sum(score_parts) / len(score_parts), 4) if score_parts else 0.0
+    robustness_score = round(sum(score_parts) / len(score_parts), 4) if score_parts else None
+    if baseline_estimate is None:
+        robustness_score = None
 
     return diagnostics, sensitivity_points, robustness_score
 
@@ -2358,37 +2552,77 @@ def compute_simple_counterfactual(
     }
 
 
+def _unusual_outcomes(y: pd.Series, outcome_name: str, kind: str, levels: dict[float, str]):
+    """Which rows count as unusual for this outcome: (mask, comparison in words, note). The mask is
+    None, and the note says why, where no comparison makes sense."""
+    values = sorted(y.unique())
+    if len(values) < 2:
+        return None, "", f"{outcome_name} has the same value in every row, so there is nothing to explain."
+    if kind == "category" and len(values) > 2:
+        return None, "", (
+            f"{outcome_name} has {len(values)} categories without a numeric order, so no group of rows stands out as "
+            "unusual. Choose a numeric outcome or one with two values."
+        )
+    if len(values) == 2:
+        # The 90th percentile of a rare event is the other value, which put every row into the
+        # unusual group and left nothing to compare it with. The score is the same whichever of
+        # the two values is called the event.
+        event = min(reversed(values), key=lambda value: int((y == value).sum()))
+        other = next(value for value in values if value != event)
+        unusual = y == event
+        text = (
+            f"the {int(unusual.sum())} rows with {outcome_name} = {levels.get(event, f'{event:g}')} and the "
+            f"{int((~unusual).sum())} rows with {outcome_name} = {levels.get(other, f'{other:g}')}"
+        )
+    else:
+        threshold = float(y.quantile(0.9))
+        unusual = y >= threshold
+        wording = f"of {threshold:.4g} or more"
+        if unusual.all():
+            # Most rows share the lowest value, such as no claim or no rain.
+            unusual = y > threshold
+            wording = f"above {threshold:.4g}"
+        text = f"the {int(unusual.sum())} rows with {outcome_name} {wording} and the {int((~unusual).sum())} others"
+    smaller = int(min(unusual.sum(), (~unusual).sum()))
+    note = (
+        f"The smaller group has only {smaller} {'row' if smaller == 1 else 'rows'}, so the order of the variables is uncertain."
+        if smaller < ROOT_CAUSE_SMALL_GROUP else ""
+    )
+    return unusual, text, note
+
+
+ROOT_CAUSE_SMALL_GROUP = 10
+
+
 def compute_root_cause_attributions(
     data_frame: pd.DataFrame,
     outcome_name: str,
     top_k: int = 5,
-) -> dict[str, list[dict[str, Any]]]:
-    if outcome_name not in data_frame.columns:
+    raw_frame: pd.DataFrame | None = None,
+) -> dict[str, Any]:
+    def unavailable(reason: str) -> dict[str, Any]:
         return {
-            "anomaly_attribution": [],
-            "distribution_change_attribution": [],
+            "status": "unavailable", "note": reason, "comparison": "",
+            "anomaly_attribution": [], "distribution_change_attribution": [],
         }
 
     kinds = data_frame.attrs.get("column_kinds", {})
-    numeric = data_frame.apply(pd.to_numeric, errors="coerce")
-    numeric = numeric.dropna(axis=1, how="all")
-    if outcome_name not in numeric.columns:
-        return {
-            "anomaly_attribution": [],
-            "distribution_change_attribution": [],
-        }
-
-    y = numeric[outcome_name].dropna()
+    numeric = data_frame.apply(pd.to_numeric, errors="coerce").dropna(axis=1, how="all")
+    y = numeric[outcome_name].dropna() if outcome_name in numeric.columns else pd.Series(dtype=float)
     if y.empty:
-        return {
-            "anomaly_attribution": [],
-            "distribution_change_attribution": [],
-        }
+        return unavailable(f"{outcome_name} has no usable values.")
+
+    levels: dict[float, str] = {}
+    if raw_frame is not None and outcome_name in raw_frame.columns:
+        levels = {item["code"]: item["value"] for item in
+                  describe_category_coding(raw_frame[outcome_name], data_frame[outcome_name]) or []}
+    unusual, comparison, note = _unusual_outcomes(y, outcome_name, kinds.get(outcome_name, ""), levels)
+    if unusual is None:
+        return unavailable(note)
 
     aligned = numeric.loc[y.index]
-    threshold = y.quantile(0.9)
-    anomaly_index = y[y >= threshold].index
-    normal_index = y[y < threshold].index
+    anomaly_index = y[unusual].index
+    normal_index = y[~unusual].index
 
     anomaly_scores = []
     dist_change_scores = []
@@ -2430,8 +2664,7 @@ def compute_root_cause_attributions(
                 "variable": column,
                 "score": score(column, aligned.loc[anomaly_index], aligned.loc[normal_index]),
                 "details": (
-                    "Difference between the rows with the highest tenth of the outcome and the others, in standard "
-                    "deviations, times |correlation with the outcome|"
+                    f"Difference between {comparison}, in standard deviations, times |correlation with the outcome|"
                 ),
             }
         )
@@ -2450,6 +2683,9 @@ def compute_root_cause_attributions(
     dist_change_scores.sort(key=lambda item: item["score"], reverse=True)
 
     return {
+        "status": "ok",
+        "note": note,
+        "comparison": comparison,
         "anomaly_attribution": anomaly_scores[:top_k],
         "distribution_change_attribution": dist_change_scores[:top_k],
     }

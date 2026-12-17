@@ -279,11 +279,12 @@
       >
         <h4 class="stage-title">
           <span class="estimation-icon">{{ estimation.status === "success" ? "✓" : "⚠" }}</span>
-          {{ estimation.status === "success" ? "Estimation complete" : "Analysis not possible" }}
+          {{ estimationTitle }}
         </h4>
         <OutdatedNote :text="estimationOutdated" />
 
         <template v-if="estimation.status === 'success'">
+          <ResultNotes :result="estimation" />
           <div class="estimation-grid">
             <article class="estimation-card">
               <p class="estimation-label">Estimated Effect</p>
@@ -295,16 +296,15 @@
             </article>
             <article class="estimation-card">
               <p class="estimation-label">Interpretation</p>
-              <p class="estimation-value">{{ interpretEffect(estimation.effect) }}</p>
+              <p class="estimation-value">{{ estimation.exploratory ? "Not interpreted" : interpretEffect(estimation.effect) }}</p>
             </article>
           </div>
-          <div class="explanation-box">
+          <div v-if="!estimation.exploratory" class="explanation-box">
             <h5 class="reasoning-title">What this means</h5>
             <p v-for="(sentence, index) in estimationExplanation" :key="`exp-${index}`" class="reasoning-text">
               {{ sentence }}
             </p>
           </div>
-          <p v-if="estimation.warning" class="estimation-warning">{{ estimation.warning }}</p>
           <p class="agent-hint">
             The full result (identification summary with all estimands, graph image, raw payload)
             is in the Inference Result panel below - identical to a run without the agent.
@@ -316,6 +316,15 @@
           <ul v-if="estimation.hints?.length" class="issue-list">
             <li v-for="(hint, index) in estimation.hints" :key="`hint-${index}`">{{ hint }}</li>
           </ul>
+          <button
+            v-if="estimation.rejected && !estimationOutdated"
+            class="agent-button"
+            type="button"
+            :disabled="busy"
+            @click="$emit('run-exploratory')"
+          >
+            Run anyway (exploratory)
+          </button>
         </template>
       </div>
     </template>
@@ -324,6 +333,7 @@
       <div :class="['stage-block', 'comparison-block', `comparison-${comparison.stability?.verdict || 'unknown'}`]">
         <h4 class="stage-title">Competing-model comparison</h4>
         <OutdatedNote :text="comparisonOutdated" />
+        <ResultNotes :result="comparison" />
         <p class="reasoning-text comparison-summary">{{ comparison.stability?.summary }}</p>
 
         <div class="comparison-grid">
@@ -350,6 +360,7 @@
 
 <script setup>
 import OutdatedNote from "./OutdatedNote.vue"
+import ResultNotes from "./ResultNotes.vue"
 import { computed, ref, watch } from "vue"
 
 import { buildInterpretation, formatEffectValue, interpretEffect, methodLabel } from "../composables/useInferenceFormatting"
@@ -412,6 +423,7 @@ defineEmits([
   "suggest-model",
   "adopt-model",
   "run-estimation",
+  "run-exploratory",
   "compare-models",
   "clear",
 ])
@@ -445,6 +457,13 @@ const methodOverride = computed(
     Boolean(props.selectedMethod) &&
     props.selectedMethod !== props.modelSuggestion?.recommended_estimator?.method_name,
 )
+
+const estimationTitle = computed(() => {
+  if (props.estimation?.status !== "success") {
+    return props.estimation?.rejected ? "Rejected by the identification checks" : "Analysis not possible"
+  }
+  return props.estimation.exploratory ? "Exploratory calculation complete" : "Estimation complete"
+})
 
 const estimationExplanation = computed(() => {
   if (props.estimation?.status !== "success") {
@@ -490,6 +509,9 @@ function describeIdentification(identification) {
   }
   if (!identification.identifiable) {
     return identification.note || "not identifiable"
+  }
+  if (identification.rejected?.length) {
+    return `rejected. ${identification.rejected.join(" ")}`
   }
   const adjustment = identification.adjustment_set?.length
     ? `adjust for ${identification.adjustment_set.join(", ")}`
@@ -923,12 +945,6 @@ function formatNumber(value) {
 .estimation-line {
   margin: 0;
   color: var(--color-text);
-}
-
-.estimation-warning {
-  margin: 0;
-  color: #b45309;
-  font-size: 0.9rem;
 }
 
 @media (max-width: 900px) {

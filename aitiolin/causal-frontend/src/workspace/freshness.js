@@ -1,11 +1,13 @@
 // A result belongs to the data, graph and variables it was calculated from. The app remembers
 // these next to each result, so that it can say when they are no longer what is on the screen.
 
-const INPUT_LABELS = {
+export const INPUT_LABELS = {
   data: "the data",
   graph: "the graph",
   treatment: "the treatment",
   outcome: "the outcome",
+  method: "the estimation method",
+  seed: "the analysis seed",
   interventionValue: "the intervention value",
   settings: "the settings",
 }
@@ -25,8 +27,8 @@ export function changedInputs(recorded, current) {
       return false
     }
     const now = String(current[name] ?? "")
-    // No variable selected is no other question.
-    if ((name === "treatment" || name === "outcome") && !now) {
+    // No variable selected is no other question, and with no method selected the app chooses.
+    if (["treatment", "outcome", "method"].includes(name) && !now) {
       return false
     }
     return now !== String(recorded[name] ?? "")

@@ -1,5 +1,64 @@
 # Changelog
 
+## Corrections to PN, PS and PNS and to the regressions — 2026-12-18
+
+Not yet part of a tagged version. Found by reading the code of 2026-12-17 again, by trying it on
+unusual data and by a second, independent review. The bundled churn sample gives the same numbers as
+before.
+
+- No bootstrap interval where every sample gives the same number. If every control had the event, PN and
+  PNS were shown with an interval from 0% to 0%, and PS and PNS if no treated observation had it. The
+  rule of 2026-12-17 covered only the opposite cases, 100% to 100%. In a simulation with 300 rows where
+  98% of the controls had the event, 3% of the datasets got such an interval, and it cannot contain
+  the true range.
+- The note that an interval may be too narrow now also appears at this end of the scale, and for PNS. In
+  that simulation the 95% interval of PN contained the true range in 87% of the datasets with weighting
+  and in 94% with logistic regression; the README has the new rows. If no quantity keeps an interval,
+  `interval.status` is `unavailable` with the reason.
+- Subgroups of a numeric variable are labelled with as many decimals as it takes. A split at 0.00005
+  read "up to 0" and "above 0", and the values 0.0000001 and 0.0000002 both read "= 0". A variable
+  whose median is its lowest value now reads "= 0" and "above 0". The panel also keeps apart two
+  rows that were recorded under the same label; it mixed them up when another run was shown.
+- Linear and logistic regression no longer refuse a variable with large values as a rank-deficient design.
+  This happened with Unix timestamps that span a few days, with timestamps in milliseconds and with
+  doses of very large values. Both are now fitted on standardized columns, as the propensity model
+  always was, so no result depends on the units of a variable. The check for an unobserved confounder
+  does the same.
+- With a timestamp, a very large amount, or a year together with an interaction, earlier estimates were
+  off from the eighth significant digit, at worst from the fifth. A comparison recorded earlier with such
+  a variable may therefore no longer be reproduced to nine digits. Its checks then ask you to run the
+  comparison again. Other estimates agree with the earlier ones to nine digits or more.
+- A category that is missing in part of the rows no longer stops the two regressions. It did so in three
+  places. A subgroup without the reference category of another variable was not assessed. One or two
+  rows in a category of their own left PN, PS and PNS without a bootstrap interval, because every
+  sample without those rows counted as failed. And the check on random subsets of the rows gave no
+  verdict. Such rows are now fitted without the missing category, as if they had been prepared on
+  their own. No estimate changes; the bootstrap intervals of PN, PS and PNS can differ where a
+  category has only a few rows, because samples that used to fail now count.
+- Linear regression no longer gives a result for one order of the rows and an error for another. With a
+  single row in a category, its standard error (HC3) divided 0 by 0, and rounding decided whether that
+  failed: in 1 to 10 of 200 orders of the datasets tried, with the message that the regression failed
+  or separated. That row is now left out of the sum, which gives the standard error of the fit without it.
+  Other intervals of the linear regression are the same to 13 digits.
+- Linear regression with adjustment variables keeps its bootstrap intervals where all of a group have
+  the same outcome, as long as its samples differ. They do, because one line is drawn through both
+  groups. The rule of 2026-12-17 removed the interval of PN if no control had the event, and that of
+  PS if every treated observation had it, and said that the samples could not show the uncertainty. A
+  note now says that the interval may be too narrow. In a simulation the interval of PN contained the
+  true range in 110 of 112 datasets without a control that has the event where 1% of the controls
+  have it, and in 25 of 58 where 2.6% do and none among 150 controls is a rare accident.
+- The note on a subgroup with too few cases could contradict itself: "about 10 of them would be
+  expected with the event ... At least 10 are needed." It now gives one decimal there: about 9.7.
+- README: the table on how good the bootstrap intervals are was measured again with the final code, every
+  row with 1,000 datasets. Entries moved by up to 2 points. The corrections are not the reason: on the
+  same datasets the code of 2026-12-17 gives the same numbers in the rows that were compared (both
+  linear rows, and the first 120 datasets of two others), apart from the intervals that the linear
+  regression now keeps.
+- README: without any effect, the subgroup check reports a contradiction in 1 to 4% of the datasets, not
+  in 1 to 1.5% on average. A further simulation with seven subgroups and few treated observations gave
+  0.8 to 2.4% for linear regression, 2.4 to 4.2% for logistic regression and 2.6 to 3.1% for weighting;
+  exact intervals would allow 2.5%. The check itself is unchanged.
+
 ## Subgroup check for the assumption behind PN, PS and PNS — 2026-12-17
 
 Not yet part of a tagged version. No existing number changes.

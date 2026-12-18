@@ -30,7 +30,7 @@
             <caption>Effect of the treatment in each subgroup you selected</caption>
             <thead><tr><th scope="col">Subgroup</th><th scope="col">Observations</th><th scope="col">Effect</th><th scope="col">Interval</th><th scope="col">Reading</th></tr></thead>
             <tbody>
-              <tr v-for="row in subgroups.subgroups" :key="row.label">
+              <tr v-for="(row, index) in subgroups.subgroups" :key="index">
                 <th scope="row">{{ row.label }}</th>
                 <td>{{ row.observations }}</td>
                 <td>{{ effectText(row.effect, true) }}</td>
@@ -70,7 +70,7 @@
               </tr>
               <tr>
                 <th scope="row">Bootstrap interval<span class="full-name">sampling uncertainty</span></th>
-                <td>How far would the ends of the range, or the single value, move with another sample of the same size? More observations make it narrower. With few events in one of the groups it can be too narrow; a note then says so.</td>
+                <td>How far would the ends of the range, or the single value, move with another sample of the same size? More observations make it narrower. If nearly all or nearly none of a group have the event, it can be too narrow, and if all or none do, there is mostly none; a note then says so.</td>
                 <td>Column “{{ intervalTitle }}”. It reaches from the lower to the upper end of the range, or around the single value.</td>
               </tr>
               <tr>

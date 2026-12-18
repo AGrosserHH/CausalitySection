@@ -27,8 +27,17 @@ MINIMUM_EXPECTED = 10
 FAILURES = (ValueError, ZeroDivisionError, FloatingPointError, np.linalg.LinAlgError)  # AnalysisError is a ValueError
 
 
-def _number(value):
-    return np.format_float_positional(value, precision=4, trim='-')
+def _numbers(values, name_the_rows):
+    """The values with four decimals, or with as many as it takes for the labels to name their rows.
+
+    Rounded further, 0.00002 would read "0", and two close values the same.
+    """
+    for decimals in range(4, 20):
+        texts = [np.format_float_positional(value, precision=decimals, trim='-') for value in values]
+        texts = ['0' if float(text) == 0 else text for text in texts]  # not "-0"
+        if name_the_rows([float(text) for text in texts]):
+            return texts
+    return [np.format_float_positional(value, trim='-') for value in values]
 
 
 def defined_subgroups(d):
@@ -40,14 +49,18 @@ def defined_subgroups(d):
         if coding['kind'] == 'numeric':
             values = d.x[:, columns[0]]
             distinct = np.unique(values)
-            if len(distinct) == 2:
-                groups += [(name, f'{name} = {_number(v)}', values == v) for v in distinct]
-                continue
             middle = float(np.median(values))
-            if middle == distinct[-1]:
-                groups += [(name, f'{name} below {_number(middle)}', values < middle), (name, f'{name} = {_number(middle)}', values == middle)]
+            if len(distinct) == 2:
+                shown = _numbers(distinct, lambda shown: shown[0] != shown[1])
+                groups += [(name, f'{name} = {text}', values == value) for value, text in zip(distinct, shown)]
+            elif middle == distinct[-1]:
+                shown, = _numbers([middle], lambda shown: np.array_equal(values < shown[0], values < middle))
+                groups += [(name, f'{name} below {shown}', values < middle), (name, f'{name} = {shown}', values == middle)]
             else:
-                groups += [(name, f'{name} up to {_number(middle)}', values <= middle), (name, f'{name} above {_number(middle)}', values > middle)]
+                shown, = _numbers([middle], lambda shown: np.array_equal(values <= shown[0], values <= middle))
+                # More than half of the rows can share the lowest value: "up to" it would suggest lower ones.
+                first = '=' if middle == distinct[0] else 'up to'
+                groups += [(name, f'{name} {first} {shown}', values <= middle), (name, f'{name} above {shown}', values > middle)]
         else:
             others = [level for level in coding['categories'] if level != coding['reference']]
             rows = {level: d.x[:, column] == 1 for level, column in zip(others, columns)}
@@ -73,7 +86,10 @@ def _too_small(d):
     if expected >= MINIMUM_EXPECTED:
         return ''
     kind = 'with' if events <= .5 else 'without'
-    return (f'Too few cases to tell an effect from chance: the smaller group has {int(smaller)} observations, and about {expected:.0f} '
+    about = f'{expected:.0f}'
+    if int(about) >= MINIMUM_EXPECTED:
+        about = f'{np.floor(expected * 10) / 10:.1f}'  # 9.75 is not "about 10" where at least 10 are needed
+    return (f'Too few cases to tell an effect from chance: the smaller group has {int(smaller)} observations, and about {about} '
             f'of them would be expected {kind} the event if the treatment changed nothing. At least {MINIMUM_EXPECTED} are needed.')
 
 

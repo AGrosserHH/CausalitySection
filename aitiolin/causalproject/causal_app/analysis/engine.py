@@ -275,10 +275,46 @@ def prepare(frame,s):
             'control':int((1-t).sum()) if s['treatment_kind']=='categorical' else None}
     return Prepared(s,t,y,x,labels,owners,encoding,sample,target,rowhash)
 
+def standardized(x):
+    """Columns with their mean removed and divided by their standard deviation.
+
+    A regression on them predicts the same as one on the columns themselves, so no estimate depends
+    on the units of a variable. On the values as they are, a timestamp or a large amount was taken
+    for a rank-deficient design, and smaller ones cost digits. A column without usable variation
+    is left as it is, for the rank check to refuse.
+    """
+    x=np.asarray(x,float)
+    if not x.size:return x
+    spread=x.std(axis=0);varies=spread>1e-12*np.abs(x).max(axis=0)
+    return np.where(varies,(x-x.mean(axis=0))/np.where(varies,spread,1.),x)
+
+def estimable(d):
+    """The comparison without the columns that its rows cannot tell from the constant.
+
+    In a subgroup, a bootstrap sample or a random subset of the rows a category can be missing. Its
+    column is then 0 in every row; if it is the reference category, the columns of the others add up
+    to 1. Either way the design lost its rank and the regression was refused, although the model only
+    has one category less there: another one takes the place of the reference. A number that is the
+    same in every row goes as well. On the rows of a comparison itself nothing is left out, because
+    prepare() refuses such variables.
+    """
+    if not d.x.size:return d
+    keep=np.ptp(d.x,axis=0)>0
+    for name in set(d.owners):
+        columns=[i for i,owner in enumerate(d.owners) if owner==name and keep[i]]
+        if len(columns)>1 and (d.x[:,columns].sum(axis=1)==1).all():keep[columns[0]]=False
+    if keep.all():return d
+    return replace(d,x=d.x[:,keep],labels=[v for v,k in zip(d.labels,keep) if k],owners=[v for v,k in zip(d.owners,keep) if k])
+
 def design(d,treatment):
-    x=np.column_stack([np.ones(len(treatment)),treatment,d.x])
+    z=standardized(d.x)
+    if d.spec['treatment_kind']!='categorical':
+        # A dose on the scale of the observed doses, for the same reason; 0 and 1 stay 0 and 1.
+        spread=d.t.std()
+        if spread>1e-12*np.abs(d.t).max():treatment=(treatment-d.t.mean())/spread
+    x=np.column_stack([np.ones(len(treatment)),treatment,z])
     idx=[i for i,n in enumerate(d.owners) if n in d.spec['interactions']]
-    if idx:x=np.column_stack([x,d.x[:,idx]*treatment[:,None]])
+    if idx:x=np.column_stack([x,z[:,idx]*treatment[:,None]])
     if x.shape[1]>MAX_COLUMNS+2:raise AnalysisError('Too many model terms after interactions.')
     return x
 
@@ -395,8 +431,20 @@ def diagnostics(d,p,w1=None,w0=None,method=None):
 
 def unavailable(reason):return {'status':'unavailable','lower':None,'upper':None,'standard_error':None,'reason':reason}
 
+def hc3(fit,x):
+    """HC3 covariance of a least-squares fit: every residual divided by one minus the leverage of its row.
+
+    A row that a coefficient of its own fits exactly, such as the only row of a category, has leverage 1
+    and no residual: 0 divided by 0. It says nothing about the other coefficients and is left out, which
+    gives what the fit without that row and its coefficient gives. Before, rounding decided whether the
+    division failed: the same rows gave a result in one order and an error in another.
+    """
+    pinv=fit.model.pinv_wexog;free=1-np.einsum('ij,ji->i',x,pinv)
+    scaled=np.divide(fit.resid,free,out=np.zeros(len(free)),where=free>1e-10)
+    return (pinv*scaled**2)@pinv.T
+
 def regression(d):
-    s=d.spec;x=design(d,d.t)
+    d=estimable(d);s=d.spec;x=design(d,d.t)
     if len(x)<=x.shape[1]+5 or np.linalg.matrix_rank(x)<x.shape[1]:raise AnalysisError('Insufficient residual degrees of freedom or rank-deficient design.','singular_design')
     a,b=(0.,1.) if s['treatment_kind']=='categorical' else (s['control_value'],s['treatment_value'])
     x0,x1=design(d,np.full(len(x),a)),design(d,np.full(len(x),b));alerts=[]
@@ -411,14 +459,15 @@ def regression(d):
                 effect=float((p1-p0)[d.target].mean())
                 gradient=(p1[:,None]*(1-p1[:,None])*x1-p0[:,None]*(1-p0[:,None])*x0)[d.target].mean(axis=0)
                 q=norm.ppf((1+s['confidence'])/2);label='HC0 sandwich/delta; empirical target covariates fixed'
+                covariance=fit.cov_params()
             else:
-                fit=sm.OLS(d.y,x).fit(cov_type='HC3',use_t=True)
+                fit=sm.OLS(d.y,x).fit();covariance=hc3(fit,x)
                 gradient=(x1-x0)[d.target].mean(axis=0);effect=float(gradient@fit.params)
                 q=student_t.ppf((1+s['confidence'])/2,fit.df_resid);label='HC3 linear contrast with t reference; empirical target covariates fixed'
                 if s['outcome_kind']=='binary':
                     pred=np.r_[x0@fit.params,x1@fit.params]
                     if ((pred<0)|(pred>1)).any():alerts.append('Linear probability predictions leave [0,1] for some interventions. Consider logistic outcome regression.')
-            se=float(np.sqrt(max(0.,gradient@fit.cov_params()@gradient)))
+            se=float(np.sqrt(max(0.,gradient@covariance@gradient)))
     except (ValueError,np.linalg.LinAlgError,RuntimeWarning,sm.tools.sm_exceptions.PerfectSeparationWarning,sm.tools.sm_exceptions.PerfectSeparationError) as exc:
         raise AnalysisError('Outcome regression failed or separated. No descriptive fallback was substituted.','estimation_failed') from exc
     if not np.isfinite([effect,se]).all():raise AnalysisError('Non-finite effect or uncertainty; no fallback substituted.','estimation_failed')
@@ -473,6 +522,7 @@ def counterfactual_shares(d):
     s = d.spec
     treated = d.t == 1
     if s['method'] in {'linear_regression', 'logistic_regression'}:
+        d = estimable(d)
         x = design(d, d.t)
         x0, x1 = design(d, np.zeros(len(x))), design(d, np.ones(len(x)))
         if np.linalg.matrix_rank(x) < x.shape[1]:

@@ -3,6 +3,7 @@ import { mount, flushPromises } from '@vue/test-utils'
 const mocks=vi.hoisted(()=>({get:vi.fn(),post:vi.fn(),state:{seed:42,pending:0}}))
 vi.mock('../workspace/client.js',()=>({default:{get:mocks.get,post:mocks.post},workspaceState:mocks.state}))
 import AnalysisPanel from '../components/AnalysisPanel.vue'
+import CausationProbabilities from '../components/CausationProbabilities.vue'
 const schema={state_id:'fixed',effective_data:'raw',warning:'Review assumptions',suggested_adjustment:['X'],columns:[{name:'T',suggested_kind:'numeric',levels:['0','1'],unique_count:2},{name:'Y',suggested_kind:'numeric',levels:['0','1'],unique_count:2},{name:'X',suggested_kind:'numeric',levels:[],unique_count:100}],dag:{}}
 function app(){return mount(AnalysisPanel,{props:{graphId:1,variables:[{id:1,name:'T'},{id:2,name:'Y'},{id:3,name:'X'}],treatmentId:1,outcomeId:2,prepareGraph:async()=>true}})}
 function button(w,label){return w.findAll('button').find(b=>b.text()===label)}
@@ -120,6 +121,16 @@ describe('Reviewed comparison panel',()=>{
    ['X = c','500','25.00 percentage points','15.0 to 35.0','Not lower'],['X = d','500','Not available','Not available','Not assessedToo few cases.']])
   // Nothing selected, or recorded before the check existed.
   for(const none of [{subgroup_check:null},{}])expect((await recordedPanel({...recorded,probabilities_of_causation:{...causation,...none}})).find('.subgroups').exists()).toBe(false)
+ })
+ it('keeps subgroups apart that were recorded under the same label',async()=>{
+  // Two values that four decimals did not tell apart. Rows keyed by their label were mixed up when another run was shown.
+  const row=(label,observations)=>({variable:'X',label,observations,treated:1,effect:null,interval:null,reading:'not_assessed',note:''})
+  const check=subgroups=>({...causation,subgroup_check:{status:'not_assessed',summary:'No subgroup could be assessed.',method:'',level:.95,variables:['X'],subgroups}})
+  const warn=vi.spyOn(console,'warn').mockImplementation(()=>{})
+  const w=mount(CausationProbabilities,{props:{data:check([row('X = 0',10),row('X = 0',20),row('X above 0',30)])}})
+  await w.setProps({data:check([row('X above 0',31),row('X = 0',11),row('X = 0',21)])})
+  expect(w.findAll('.subgroups tbody tr').map(r=>r.findAll('th,td').slice(0,2).map(c=>c.text()))).toEqual([['X above 0','31'],['X = 0','11'],['X = 0','21']])
+  expect(warn.mock.calls.map(call=>String(call[0])).filter(text=>text.includes('Duplicate keys'))).toEqual([]);warn.mockRestore()
  })
  it('compares the ranges of the other methods, if the checks have them',async()=>{
   const [first,...others]=checked.checks,ranges={PN:[.605,1],PS:null,PNS:[.259,.384]}

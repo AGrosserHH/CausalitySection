@@ -255,6 +255,19 @@ class CheckVerdictTests(unittest.TestCase):
         self.assertEqual((subsets['repetitions'], subsets['successful']), (20, 15))
         self.assertIn('5 of 20 repetitions could not be estimated', subsets['summary'])
 
+    def test_a_category_with_one_row_does_not_stop_the_repetitions(self):
+        # One random subset in five lacks that row. The regressions refused such a subset as a rank-deficient design,
+        # and the check gave no verdict. The linear one also failed for a few shuffles, by a division of 0 by 0.
+        frame = data()
+        frame.loc[5, 'Region'] = 'D'
+        covariates = [{'name': 'X', 'kind': 'numeric'}, {'name': 'Region', 'kind': 'nominal', 'reference': 'A'}]
+        event = {'outcome': 'Event', 'outcome_kind': 'binary', 'event_value': '1', 'method': 'logistic_regression'}
+        for label, changes in (('linear', {}), ('logistic', event)):
+            with self.subTest(label):
+                result = by_id(run_checks(frame, DAG, spec(covariates=covariates, **changes)))
+                self.assertEqual(result['data_subsample']['successful'], 20)
+                self.assertEqual(result['placebo_treatment']['successful'], PLACEBO_REPETITIONS)
+
     def test_large_data_skips_the_checks_that_fit_again_many_times(self):
         found = by_id(run_checks(data(SIMULATION_ROW_LIMIT + 50), DAG, spec()))
         for name in ('placebo_treatment', 'random_covariate', 'data_subsample'):
@@ -329,6 +342,20 @@ class UnobservedConfounderTests(unittest.TestCase):
         self.assertTrue(self.sensitivity['same_model_as_recorded'])
         self.assertAlmostEqual(self.sensitivity['estimated_effect'], self.result['estimated_effect'], places=9)
         self.assertNotIn('another model', self.sensitivity['detail'])
+
+    def test_it_does_not_depend_on_the_units_of_a_variable(self):
+        # On the values as they are, a timestamp left this check without its regression.
+        frame, dose = data(), {'treatment': 'Dose', 'treatment_kind': 'continuous'}
+        for label, plain, other, in_other_units in (
+                ('adjustment variable', spec(), spec(), frame.assign(X=1.7e12 + 3e8 * frame.X)),
+                ('dose', spec(control_value=-1, treatment_value=1.5, **dose), spec(control_value=-1e12, treatment_value=1.5e12, **dose),
+                 frame.assign(Dose=1e12 * frame.Dose))):
+            with self.subTest(label):
+                expected = by_id(run_checks(frame, DAG, plain))['unobserved_confounding']
+                found = by_id(run_checks(in_other_units, DAG, other))['unobserved_confounding']
+                self.assertEqual(found['status'], 'information')
+                for name in ('estimated_effect', 'standard_error', 'robustness_value', 'partial_r2_treatment_outcome', 't_value'):
+                    self.assertAlmostEqual(found[name] / expected[name], 1, places=9)
 
     def test_it_says_so_when_the_comparison_uses_another_model(self):
         for changes in ({'method': 'propensity_score_matching'}, {'interactions': ['X']}):

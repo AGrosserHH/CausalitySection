@@ -18,7 +18,9 @@ import numpy as np
 import statsmodels.api as sm
 
 from .causation import applies as causation_applies, method_ranges
-from .engine import METHODS, AnalysisError, counterfactual_shares, identify, point_estimate, prepare, target_rows, validate_spec
+from .engine import (
+    METHODS, AnalysisError, counterfactual_shares, identify, point_estimate, prepare, standardized, target_rows, validate_spec,
+)
 
 CHECKS_SCHEMA = 'aitiolin.p1.checks.v1'
 # Adjusted estimates that differ by more than this share of the largest one are flagged, and
@@ -85,12 +87,18 @@ def _linear_fit(d):
     residual degrees of freedom, or None where the regression cannot be fitted.
     """
     rows = len(d.t)
-    design = np.column_stack([np.ones(rows), d.t, d.x])
+    spec = d.spec
+    treatment, step = d.t, 1.0
+    if spec['treatment_kind'] != 'categorical':
+        # The dose in the units of the engine's own regression: the estimate does not depend on them, the arithmetic does.
+        spread = float(d.t.std())
+        if not spread > 1e-12 * np.abs(d.t).max():
+            return None
+        treatment, step = (d.t - d.t.mean()) / spread, float(spec['treatment_value'] - spec['control_value']) / spread
+    design = np.column_stack([np.ones(rows), treatment, standardized(d.x)])
     if rows <= design.shape[1] + 5 or np.linalg.matrix_rank(design) < design.shape[1]:
         return None
     fit = sm.OLS(d.y, design).fit()
-    spec = d.spec
-    step = 1.0 if spec['treatment_kind'] == 'categorical' else float(spec['treatment_value'] - spec['control_value'])
     estimate, standard_error = float(fit.params[1] * step), float(fit.bse[1] * abs(step))
     freedom = float(fit.df_resid)
     if not np.isfinite([estimate, standard_error]).all() or standard_error <= 0 or freedom <= 0:

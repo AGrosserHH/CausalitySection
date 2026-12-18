@@ -325,6 +325,106 @@ class IntervalTests(unittest.TestCase):
                     # The other two keep theirs.
                     self.assertEqual(sum(item['interval'] is None for item in result['quantities']), int(count == 0))
 
+    def test_the_same_at_the_other_end_of_the_scale(self):
+        # Nearly every control with the event, or nearly no treated observation: the upper end of PN, or of PS,
+        # rests on the few others, and that of PNS with it.
+        frame, _ = population(3000)
+        for names, group, outcome, words in (('PN and PNS', 0, 0, 'controls without Y = 1'),
+                                             ('PS and PNS', 1, 1, 'treated observations with Y = 1')):
+            cases = frame.index[(frame['T'] == group) & (frame['Y'] == outcome)]
+            for count in (0, 1, 19, 20):
+                with self.subTest(quantities=names, count=count):
+                    few = frame.copy()
+                    few.loc[cases[count:], 'Y'] = 1 - outcome
+                    result = self.interval_of(few, counterfactual_shares, method='propensity_score_weighting')
+                    notes = [note for note in result['notes'] if 'too narrow' in note or 'there are no' in note]
+                    for name in names.split(' and '):
+                        self.assertEqual(quantity(result, name)['interval'] is None, count == 0)
+                    if count == 20:
+                        self.assertEqual(notes, [])
+                    elif count:
+                        one = words.replace('controls', 'control').replace('observations', 'observation') if count == 1 else words
+                        self.assertEqual(notes, [f'The bootstrap intervals of {names} may be too narrow: they depend on only {count} {one}.'])
+                    else:
+                        self.assertEqual(notes, [f'{names} have no bootstrap interval: there are no {words}, so the samples cannot show '
+                                                 'how uncertain they are.'])
+
+    def test_an_interval_that_no_sample_can_move_is_not_shown(self):
+        # All of a group with the same outcome: every sample repeats the same share. An interval from 0% to 0% says
+        # as little about the uncertainty as one from 100% to 100%.
+        frame, _ = population(600)
+        treated = frame['T'] == 1
+        none = '{} no bootstrap interval: there are no {}, so the samples cannot show how uncertain {}.'
+        for label, same, shown, notes in (
+                ('every control has the event', [(~treated, 1)], set(), [none.format('PN and PNS have', 'controls without Y = 1', 'they are')]),
+                ('no control has it', [(~treated, 0)], {'PS', 'PNS'}, [none.format('PN has', 'controls with Y = 1', 'it is')]),
+                ('no treated observation has it', [(treated, 0)], set(),
+                 [none.format('PS and PNS have', 'treated observations with Y = 1', 'they are')]),
+                ('every treated observation has it', [(treated, 1)], {'PN', 'PNS'},
+                 [none.format('PS has', 'treated observations without Y = 1', 'it is')]),
+                ('the groups have no outcome in common', [(treated, 1), (~treated, 0)], set(),
+                 [none.format('PN has', 'controls with Y = 1', 'it is'), none.format('PS has', 'treated observations without Y = 1', 'it is'),
+                  none.format('PNS has', 'controls with Y = 1 and no treated observations without Y = 1', 'it is')])):
+            data = frame.copy()
+            for rows, outcome in same:
+                data.loc[rows, 'Y'] = outcome
+            for method in ('propensity_score_weighting', 'logistic_regression'):
+                if method == 'logistic_regression' and len(same) == 2:
+                    continue  # separated: no estimate at all
+                with self.subTest(label, method=method):
+                    result = self.interval_of(data, counterfactual_shares, method=method)
+                    self.assertEqual(result['status'], 'available')
+                    intervals = {item['id']: item['interval'] for item in result['quantities'] if item['interval']}
+                    self.assertEqual(set(intervals), shown)
+                    for interval in intervals.values():
+                        self.assertGreater(interval['upper'] - interval['lower'], .01)
+                    self.assertEqual([note for note in result['notes'] if 'no bootstrap interval' in note], notes)
+                    self.assertEqual(result['interval']['status'], 'available' if shown else 'unavailable')
+                    self.assertEqual(result['interval']['requested_replicates'], 200)
+                    if not shown:
+                        self.assertIn('same outcome', result['interval']['reason'])
+                        self.assertNotIn('level', result['interval'])
+
+
+    def test_linear_regression_keeps_an_interval_that_its_samples_move(self):
+        # No control has the event. Weighting and logistic regression then put the share of the treated without the
+        # treatment at 0 in every sample. Linear regression draws one line through both groups, so its samples differ
+        # and the interval stays. Without an adjustment variable there is no line, and every sample says 0 again.
+        frame, _ = population(600)
+        frame.loc[frame['T'] == 0, 'Y'] = 0
+        none = 'PN has no bootstrap interval: there are no controls with Y = 1, so the samples cannot show how uncertain it is.'
+        doubted = 'The bootstrap interval of PN may be too narrow: there are no controls with Y = 1.'
+        for label, changes, shown in (('one line through both groups', {}, True), ('no adjustment variable', {'covariates': []}, False)):
+            with self.subTest(label):
+                result = self.interval_of(frame, counterfactual_shares, method='linear_regression', **changes)
+                item = quantity(result, 'PN')
+                self.assertEqual(item['interval'] is not None, shown)
+                self.assertEqual([note for note in result['notes'] if 'controls with Y = 1' in note], [doubted if shown else none])
+                if shown:
+                    self.assertLess(item['interval']['lower'], item['lower'] - .01)
+                    self.assertEqual(result['interval']['status'], 'available')
+
+    def test_a_category_with_one_row_does_not_cost_the_intervals(self):
+        # One bootstrap sample in three lacks such a row. The category is then left out of that sample's model. The
+        # regressions counted the sample as failed before, and with one or two such rows too many failed for an interval.
+        frame, _ = population(1500)
+        frame['G'] = np.random.default_rng(3).choice(['a', 'b', 'c'], len(frame))
+        own, reference, once = frame.copy(), frame.copy(), frame.assign(Flag=0)
+        own.loc[7, 'G'] = 'rare'
+        reference.loc[[7, 8], 'G'] = 'rare'
+        once.loc[7, 'Flag'] = 1
+        x = {'name': 'X', 'kind': 'numeric'}
+        for label, data, covariates in (
+                ('one row in a category of its own', own, [x, {'name': 'G', 'kind': 'nominal', 'reference': 'a'}]),
+                ('a reference category with two rows', reference, [x, {'name': 'G', 'kind': 'nominal', 'reference': 'rare'}]),
+                ('a number that is 1 in one row and 0 in the others', once, [x, {'name': 'Flag', 'kind': 'numeric'}])):
+            for method in ('linear_regression', 'logistic_regression'):
+                with self.subTest(label, method=method):
+                    result = self.interval_of(data, counterfactual_shares, method=method, covariates=covariates)
+                    self.assertEqual(result['interval']['status'], 'available')
+                    self.assertEqual(result['interval']['rejected_replicates']['failed_fits'], 0)
+                    self.assertTrue(all(item['interval'] for item in result['quantities']))
+
 
 # Method, rows, then intercept, effect and slope of the model that creates the event. The method's own model is
 # right in all of them, so only the sampling is tested. Shares with the event without and with the treatment:
@@ -338,6 +438,10 @@ COVERAGE_CASES = {
     'weighting, 2% and 20%': ('propensity_score_weighting', 300, -4, 2.5, .5),
     'weighting, 2% and 20%, 1,000 rows': ('propensity_score_weighting', 1000, -4, 2.5, .5),
     'weighting, 80% and 98%': ('propensity_score_weighting', 300, 1.5, 2.5, .5),
+    # The treatment lowers the share, and few controls are without the event: the upper ends of PN and PNS rest on them.
+    'logistic, 98% and 80%': ('logistic_regression', 300, 4, -2.5, .5),
+    'weighting, 98% and 80%': ('propensity_score_weighting', 300, 4, -2.5, .5),
+    'weighting, 98% and 80%, 1,000 rows': ('propensity_score_weighting', 1000, 4, -2.5, .5),
 }
 
 

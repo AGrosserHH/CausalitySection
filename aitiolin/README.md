@@ -229,7 +229,13 @@ intervals where supported and overlap/balance diagnostics, recorded as workspace
 `examples/<id>/load/`. Propensity matching shares a match equally between observations that are
 tied for nearest, so the estimate cannot depend on the order of the rows, and it is refused when
 no adjustment variable is selected, because then there is nothing to match on. The result lists
-how many matches were ties and how many observations were used as matches.
+how many matches were ties and how many observations were used as matches. The two outcome
+regressions are fitted on standardized adjustment variables, so a result does not depend on the
+units of a variable: a timestamp in seconds gives the same estimate as the same time in days.
+In a subgroup, a bootstrap sample or a random subset of the rows a category of an adjustment
+variable can be missing; the regressions then fit those rows without it. The interval of the linear
+regression (HC3) leaves out a row that is the only one of its category: a coefficient of its own
+fits that row exactly, and HC3 is not defined for it.
 
 **Was it the treatment? PN, PS and PNS.** For two treatment values and an outcome with two values
 the result contains `probabilities_of_causation`:
@@ -256,7 +262,8 @@ the result contains `probabilities_of_causation`:
   observations without the event, would be expected in the smaller group if the treatment changed
   nothing, and not for matching, which has no interval.
 - *What the subgroup check can and cannot find.* In simulated data without any effect it found a contradiction
-  in 1 to 1.5% of the datasets on average and in 3 to 7% in the worst situation. Where the treatment prevented the event in 40%
+  in 1 to 4% of the datasets, depending on the method and on how few treated observations a subgroup has, and
+  in 3 to 7% in the worst situation; exact intervals would allow 2.5% at most. Where the treatment prevented the event in 40%
   of the rows, it found a drop of 20 percentage points in about 80% of the datasets with 500 rows, and a
   drop of 10 points in a third of those with 1,000 rows and 90% of those with 3,000. Smaller drops
   mostly go unnoticed, and so does any that does not follow the selected variables. No
@@ -280,18 +287,31 @@ the result contains `probabilities_of_causation`:
 
   | Method | Rows | Event without / with treatment | PN | PS | PNS |
   |---|---|---|---|---|---|
-  | Linear regression | 300 | 3% / 23% | 99% | 94% | 94% |
-  | Linear regression | 300 | 57% / 97% | 93% | 100% | 93% |
-  | Logistic regression | 300 | 2% / 20% | 98% | 92% | 93% |
-  | Logistic regression | 1,000 | 2% / 20% | 95% | 94% | 94% |
+  | Linear regression | 300 | 3% / 23% | 99% | 93% | 94% |
+  | Linear regression | 300 | 57% / 97% | 95% | 100% | 95% |
+  | Logistic regression | 300 | 2% / 20% | 98% | 94% | 93% |
+  | Logistic regression | 1,000 | 2% / 20% | 95% | 94% | 93% |
   | Logistic regression | 300 | 80% / 98% | 94% | 98% | 93% |
-  | Weighting | 300 | 2% / 20% | 90% | 92% | 92% |
-  | Weighting | 1,000 | 2% / 20% | 92% | 94% | 94% |
-  | Weighting | 300 | 80% / 98% | 94% | 90% | 93% |
+  | Weighting | 300 | 2% / 20% | 90% | 94% | 93% |
+  | Weighting | 1,000 | 2% / 20% | 92% | 93% | 93% |
+  | Weighting | 300 | 80% / 98% | 93% | 89% | 93% |
+  | Logistic regression | 300 | 98% / 80% | 94% | 100% | 92% |
+  | Weighting | 300 | 98% / 80% | 87% | 100% | 92% |
+  | Weighting | 1,000 | 98% / 80% | 91% | 100% | 93% |
 
-  The two linear cases have an interval in 88% and 78% of the datasets. PN depends on the controls with the
-  event and PS on the treated observations without it: with none there is no interval, below 20 a
-  note says that it may be too narrow. To repeat the simulation (it takes long), set
+  The two linear cases have an interval in 87% and 80% of the datasets, the two cases with 300 rows and
+  98% / 80% in 98%, the others in all of them. In the last three rows the treatment
+  lowers the share, so PS can be anything from 0 to 100% and its interval says the same. What a group would have had under
+  the other treatment is learned from the other group, so PN rests on the outcomes of the controls and
+  PS on those of the treated observations. If all of them have the same outcome, every bootstrap sample
+  repeats the same share and there is no interval; with fewer than 20 of the rarer outcome a note says
+  that the interval may be too narrow. Linear regression with adjustment variables is the exception: it
+  draws one line through both groups, so its samples still differ, and it keeps the interval with that
+  note. With 300 simulated rows that interval contained the true range in 110 of 112 datasets where 1% of
+  the controls have the event, but only in 25 of 58 where 2.6% do and a sample without any is a rare
+  accident. PNS has no interval if every control has the event or no treated
+  observation has it, and gets the note with fewer than 20 controls without the event or fewer than 20
+  treated observations with it. To repeat the simulation (it takes long), set
   `AITIOLIN_COVERAGE_DATASETS=1000` and run `python manage.py test causal_app.analysis.test_causation`.
 - If the treatment lowers the share with the event, the lower ends are 0%. To ask what the treatment
   prevents, select the other outcome value as the event.

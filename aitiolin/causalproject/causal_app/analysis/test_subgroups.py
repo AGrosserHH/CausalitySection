@@ -1,9 +1,11 @@
 """The subgroup check behind single values of PN, PS and PNS. Pure functions: no Django, no network."""
 import unittest
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 
+from causal_app.analysis import subgroups
 from causal_app.analysis.engine import AnalysisError, analyze, prepare, validate_spec
 from causal_app.analysis.subgroups import defined_subgroups
 
@@ -65,6 +67,31 @@ class DefinitionTests(unittest.TestCase):
         frame['Age'] = np.where(frame['Age'] < 40, frame['Age'], 99)
         self.assertEqual([label for label, _ in self.labels(frame, 'Age')], ['Age below 99', 'Age = 99'])
 
+    def test_a_median_that_is_the_smallest_value_is_named_as_that_value(self):
+        frame = data()
+        frame['Age'] = np.where(frame['Age'] < 60, 0, frame['Age'])
+        self.assertEqual(self.labels(frame, 'Age'), [('Age = 0', (frame['Age'] == 0).sum()), ('Age above 0', (frame['Age'] > 0).sum())])
+
+    def test_a_label_keeps_the_digits_that_name_its_rows(self):
+        # With four decimals these read "up to 0" and "above 0", or "up to -0".
+        frame = data()
+        for label, values in (('a rate', frame['Age'] / 1e6), ('around zero', (frame['Age'] - 50.5) / 1e7), ('large', frame['Age'] * 1e9 + .25)):
+            with self.subTest(label):
+                (lower, count), (upper, _) = self.labels(frame.assign(Age=values), 'Age')
+                shown = lower.removeprefix('Age up to ')
+                self.assertEqual(upper, f'Age above {shown}')
+                self.assertEqual(int((values <= float(shown)).sum()), count)
+                self.assertEqual(count, (values <= values.median()).sum())
+                self.assertNotIn('e', shown)
+                self.assertNotEqual(float(shown), 0)
+
+    def test_two_close_values_keep_different_labels(self):
+        frame = data()
+        for values, labels in (((1 + frame['Member']) / 1e7, ['Member = 0.0000001', 'Member = 0.0000002']),
+                               (1 + frame['Member'] / 1e7, ['Member = 1', 'Member = 1.0000001']),
+                               (frame['Member'] / 3, ['Member = 0', 'Member = 0.3333'])):
+            self.assertEqual([label for label, _ in self.labels(frame.assign(Member=values), 'Member')], labels)
+
 
 class CheckTests(unittest.TestCase):
     def test_an_opposite_effect_behind_a_positive_average_is_found(self):
@@ -110,6 +137,20 @@ class CheckTests(unittest.TestCase):
                 self.assertAlmostEqual(check['subgroups'][1]['effect'], alone['estimated_effect'], places=8)
                 self.assertEqual(check['subgroups'][1]['observations'], len(members))
 
+    def test_a_subgroup_without_the_reference_category_of_another_variable_is_assessed(self):
+        # No member lives in the reference region. Among the members the columns of the other regions then add up to 1
+        # like the constant, and the regressions refused the subgroup as a rank-deficient design.
+        frame = data()
+        frame.loc[(frame['Member'] == 1) & (frame['Region'] == 'North'), 'Region'] = 'South'
+        members = frame[frame['Member'] == 1].reset_index(drop=True)
+        others = [{'name': 'Age', 'kind': 'numeric'}, {'name': 'Region', 'kind': 'nominal', 'reference': 'South'}]
+        for method in ('linear_regression', 'logistic_regression'):
+            with self.subTest(method):
+                row = block(frame, method=method, subgroups=['Member'])['subgroup_check']['subgroups'][1]
+                alone = analyze(members, DAG, spec(method=method, covariates=others, subgroups=[]))
+                self.assertEqual((row['label'], row['reading'], row['note']), ('Member = 1', 'not_lower', ''))
+                self.assertAlmostEqual(row['effect'], alone['estimated_effect'], places=8)
+
     def test_intervals_are_widened_for_the_number_of_subgroups(self):
         frame = data()
 
@@ -135,6 +176,16 @@ class CheckTests(unittest.TestCase):
                 self.assertEqual((check['status'], set(readings(check).values())), ('not_assessed', {'not_assessed'}))
                 self.assertEqual(check['summary'], 'No subgroup could be assessed.')
                 self.assertIn('Too few cases to tell an effect from chance', check['subgroups'][0]['note'])
+
+    def test_the_note_on_few_cases_does_not_round_up_to_what_is_needed(self):
+        # 39 observations in the smaller group and a quarter with the event: 9.75 expected. It read "about 10 of them
+        # would be expected ... At least 10 are needed."
+        events = (np.arange(200) % 4 == 0).astype(float)
+        note = lambda treated: subgroups._too_small(SimpleNamespace(t=np.r_[np.ones(treated), np.zeros(200 - treated)], y=events))
+        self.assertIn('about 9.7 of them would be expected with the event', note(39))
+        self.assertIn('At least 10 are needed.', note(39))
+        self.assertIn('about 9 of them', note(36))
+        self.assertEqual(note(40), '')
 
     def test_one_small_subgroup_does_not_stop_the_others(self):
         frame = data()

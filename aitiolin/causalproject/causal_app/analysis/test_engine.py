@@ -1,8 +1,11 @@
 import copy
 import unittest
+from dataclasses import replace
 import numpy as np
 import pandas as pd
-from causal_app.analysis.engine import AnalysisError, analyze, identify, inspect_columns, validate_spec, weights
+import statsmodels.api as sm
+from causal_app.analysis.engine import (AnalysisError, analyze, counterfactual_shares, estimable, identify, inspect_columns, prepare,
+                                        regression, validate_spec, weights)
 
 DAG={'nodes':[{'name':v} for v in ['T','Y','X','Region']], 'edges':[{'source':a,'target':b} for a,b in [('X','T'),('X','Y'),('T','Y'),('Region','Y')]]}
 # Region as the only confounder, and no confounder at all, for tests of a discrete or constant propensity score.
@@ -48,6 +51,70 @@ class EngineTests(unittest.TestCase):
     def test_continuous_contrast(self):
         f=data();f['T']=np.linspace(10,100,len(f));f.Y=3*f['T']+f.X
         self.assertAlmostEqual(analyze(f,DAG,spec(treatment_kind='continuous',control_value=20,treatment_value=40))['estimated_effect'],60,places=7)
+    def test_the_units_of_an_adjustment_variable_do_not_change_the_result(self):
+        # A timestamp in seconds over a few days, or in milliseconds: on the values as they are, the regressions
+        # refused it as a rank-deficient design, and milder cases cost the estimate digits.
+        f=data();binary=f.assign(Y=(f.Y>f.Y.median()).astype(int))
+        cases=[('linear',f,{}),('linear with interaction',f,{'interactions':['X'],'estimand':'ATT'}),
+               ('logistic',binary,{'method':'logistic_regression','outcome_kind':'binary','event_value':'1'}),
+               ('logistic with interaction',binary,{'method':'logistic_regression','outcome_kind':'binary','event_value':'1','interactions':['X']}),
+               ('weighting',binary,{'method':'propensity_score_weighting','outcome_kind':'binary','event_value':'1','bootstrap_reps':50})]
+        def numbers(frame,changes):
+            a=analyze(frame,DAG,spec(**changes));p=a['probabilities_of_causation']
+            return [a['estimated_effect'],a['confidence_interval']['lower'],a['confidence_interval']['upper'],
+                    *(v for item in p.get('quantities',[]) for v in (item['lower'],item['upper']))]
+        for label,frame,changes in cases:
+            expected=numbers(frame,changes)
+            for unit,values in (('seconds',1.7e9+3e5*frame.X),('milliseconds',1.7e12+3e8*frame.X),('a year',2020+3*frame.X),('billionths',frame.X/1e9)):
+                with self.subTest(label,unit=unit):
+                    np.testing.assert_allclose(numbers(frame.assign(X=values),changes),expected,rtol=1e-9,atol=1e-12)
+    def test_the_units_of_a_dose_do_not_change_the_result(self):
+        f=data();f['T']=np.linspace(10,100,len(f));f.Y=3*f['T']+f.X;s=dict(treatment_kind='continuous',interactions=['X'])
+        expected=analyze(f,DAG,spec(control_value=20,treatment_value=40,**s))
+        large=analyze(f.assign(T=f['T']*1e12),DAG,spec(control_value=20e12,treatment_value=40e12,**s))
+        self.assertAlmostEqual(expected['estimated_effect'],60,places=7)
+        for name in ('lower','upper'):self.assertAlmostEqual(large['confidence_interval'][name],expected['confidence_interval'][name],places=7)
+        self.assertAlmostEqual(large['estimated_effect'],60,places=7)
+    def test_a_variable_that_does_not_vary_beyond_rounding_is_still_refused(self):
+        f=data();f['X']=5+1e-15*np.arange(len(f))%3
+        with self.assertRaisesRegex(AnalysisError,'rank-deficient'):analyze(f,DAG,spec())
+    def test_a_category_that_is_missing_in_some_rows_is_left_out_of_their_model(self):
+        # A subgroup, a bootstrap sample or a random subset can lack a category. Its column is then 0 in every row, or,
+        # if it is the reference category, the columns of the others add up to 1: the regressions refused both as a
+        # rank-deficient design. The model there has one category less, as if those rows had been prepared on their own.
+        f=data();f['Region']=np.random.default_rng(5).choice(['A','B','C','D'],len(f));f['Half']=(f.X>0).astype(int)
+        f['Event']=(f.Y>f.Y.median()).astype(int);numeric=[{'name':'X','kind':'numeric'},{'name':'Half','kind':'numeric'}]
+        region=lambda reference:[{'name':'Region','kind':'nominal','reference':reference}]
+        def numbers(frame,covariates,rows=None,**changes):
+            d=prepare(frame,validate_spec(spec(covariates=covariates,**changes)))
+            if rows is not None:
+                self.assertIs(estimable(d),d)  # on all rows there is nothing to leave out
+                d=replace(d,t=d.t[rows],y=d.y[rows],x=d.x[rows],target=np.ones(int(rows.sum()),bool))
+            effect,interval,_=regression(d)
+            return [effect,interval['lower'],interval['upper'],*(counterfactual_shares(d) if d.spec['outcome_kind']=='binary' else ())]
+        event={'outcome':'Event','outcome_kind':'binary','event_value':'1'}
+        models=[('linear',{}),('linear with interaction',{'interactions':['Region']}),('linear, yes or no',event),
+                ('logistic',{**event,'method':'logistic_regression'}),('logistic with interaction',{**event,'method':'logistic_regression','interactions':['Region']})]
+        for label,rows,alone in (('without the reference category',f.Region!='A',numeric+region('B')),
+                                 ('without another category',f.Region!='C',numeric+region('A')),
+                                 ('a number that is the same in every row',f.X>0,numeric[:1]+region('A'))):
+            for model,changes in models:
+                with self.subTest(label,model=model):
+                    part=numbers(f,numeric+region('A'),rows.to_numpy(),**changes)
+                    np.testing.assert_allclose(part,numbers(f[rows].reset_index(drop=True),alone,**changes),rtol=1e-9,atol=1e-12)
+    def test_the_only_row_of_a_category_gives_the_same_result_in_every_row_order(self):
+        # A coefficient of its own fits that row exactly: leverage 1 and no residual, so HC3 divided 0 by 0. Rounding
+        # decided whether the division failed, and the same rows gave a result in one order and an error in another.
+        f=data();f.loc[5,'Region']='D';s=spec(covariates=[{'name':'X','kind':'numeric'},{'name':'Region','kind':'nominal','reference':'A'}])
+        numbers=lambda a:[a['estimated_effect'],a['confidence_interval']['lower'],a['confidence_interval']['upper']]
+        expected=numbers(analyze(f.drop(index=5),DAG,s))  # that row says nothing about the other coefficients
+        for seed in (*range(20),161):  # in order 161 the division failed where this test was written
+            with self.subTest(order=seed):
+                np.testing.assert_allclose(numbers(analyze(f.sample(frac=1,random_state=seed),DAG,s)),expected,rtol=1e-9)
+    def test_the_interval_of_the_linear_regression_is_hc3_with_a_t_reference(self):
+        f=data();interval=analyze(f,DAG,spec())['confidence_interval']
+        fit=sm.OLS(f.Y,sm.add_constant(f[['T','X']])).fit(cov_type='HC3',use_t=True)
+        np.testing.assert_allclose([interval['lower'],interval['upper'],interval['standard_error']],[*fit.conf_int().loc['T'],fit.bse['T']],rtol=1e-9)
     def test_continuous_att_rejected(self):
         with self.assertRaises(AnalysisError):validate_spec(spec(treatment_kind='continuous',estimand='ATT'))
     def test_dose_extrapolation_rejected(self):

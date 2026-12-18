@@ -28,6 +28,12 @@ SMALL_GROUP = 10
 # The unobserved share is learned from the other group. With few of the cases it depends on there, the
 # bootstrap interval is too narrow: simulated with weighting, the 95% interval of PN held the truth in 88%
 # of the datasets with about 4 events among the controls, 91% with 10 and 93% with 18 (CoverageTests).
+# The same at the other end of the scale: with about 3 controls without the event it held the true range of
+# PN in 87% of the datasets and that of PNS in 92%, with about 10 in 91% and 93%.
+# Linear regression with adjustment variables keeps its interval even without any such case, because its
+# samples still differ (_doubts). Simulated with 300 rows and a linear model that is right: the interval of
+# PN held the true range in 110 of 112 datasets without a control that has the event where 1% of the
+# controls have it, and in 25 of 58 where 2.6% do and none among 150 controls is a rare accident.
 FEW_IN_OTHER_GROUP = 20
 TOLERANCE = 1e-9
 FAILURES = (ValueError, ZeroDivisionError, FloatingPointError, np.linalg.LinAlgError)  # AnalysisError is a ValueError
@@ -98,11 +104,11 @@ def _intervals(d, counterfactual, single):
     """Percentile bootstrap: for a range from its lower to its upper end, for a single value around it."""
     spec = d.spec
     if spec['uncertainty'] == 'none':
-        return _unavailable('Not requested.'), {}
+        return _unavailable('Not requested.'), {}, set()
     if spec['method'] == 'propensity_score_matching':
-        return _unavailable('An ordinary bootstrap is not valid for matching, so none is substituted.'), {}
+        return _unavailable('An ordinary bootstrap is not valid for matching, so none is substituted.'), {}, set()
     if len(d.t) > BOOTSTRAP_ROW_LIMIT:
-        return _unavailable(f'The full-refit bootstrap is limited to {BOOTSTRAP_ROW_LIMIT:,} observations.'), {}
+        return _unavailable(f'The full-refit bootstrap is limited to {BOOTSTRAP_ROW_LIMIT:,} observations.'), {}, set()
     rng = np.random.default_rng([spec['seed'], 4])
     samples = {'PN': [], 'PS': [], 'PNS': []}
     rejected = {'failed_fits': 0, 'impossible_shares': 0}
@@ -127,12 +133,15 @@ def _intervals(d, counterfactual, single):
                 samples[name].append(limits)
     needed = max(MINIMUM_SAMPLES, MINIMUM_SUCCESS_SHARE * spec['bootstrap_reps'])
     tail = (1 - spec['confidence']) / 2
-    result = {}
+    result, still = {}, set()
     for name, values in samples.items():
         if len(values) >= needed:
             values = np.array(values)
             result[name] = {'lower': float(np.quantile(values[:, 0], tail)),
                             'upper': float(np.quantile(values[:, 0 if single else 1], 1 - tail))}
+            # Every sample with the same answer: such an interval has no width, whatever the uncertainty is.
+            if np.ptp(values[:, :1] if single else values, axis=0).max() <= TOLERANCE:
+                still.add(name)
     counts = {'requested_replicates': spec['bootstrap_reps'], 'successful_replicates': len(samples['PNS']),
               # PN needs treated rows with the event and PS controls without it; a sample can have none.
               'successful_replicates_by_quantity': {name: len(values) for name, values in samples.items()},
@@ -143,11 +152,59 @@ def _intervals(d, counterfactual, single):
                       '0–100%, and too few samples are left. Choose logistic outcome regression or weighting.')
         else:
             reason = 'Too many bootstrap refits failed; no partial interval is presented.'
-        return {**_unavailable(reason), **counts}, {}
+        return {**_unavailable(reason), **counts}, {}, set()
     return {'status': 'available', 'level': spec['confidence'], **counts, 'seed': spec['seed'],
             'method': ('Percentile bootstrap, the model refitted in every replicate; '
                        + ('around the single value' if single else 'from the lower to the upper end of the range')),
-            'scope': 'Independent observations; excludes graph and unmeasured-confounding uncertainty.'}, result
+            'scope': 'Independent observations; excludes graph and unmeasured-confounding uncertainty.'}, result, still
+
+
+def _cases(d, event):
+    """How many controls (0) and treated observations (1) have the event (1) or not (0), with the words for them."""
+    cases = {}
+    for treated, group in enumerate(('control', 'treated observation')):
+        for has in (1, 0):
+            count = int(((d.t == treated) & (d.y == has)).sum())
+            cases[treated, has] = count, f"{group}{'' if count == 1 else 's'} {'with' if has else 'without'} {event}"
+    return cases
+
+
+def _doubts(cases, spread, still):
+    """Sentences on intervals that few cases make too narrow. Removes from `spread` the ones no sample can vary.
+
+    What a group would have had under the other treatment is learned from the other group: PN rests on
+    the outcomes of the controls, PS on those of the treated. If all of them are the same, weighting and
+    logistic regression repeat the same share in every bootstrap sample, and the interval would have no
+    width however few rows there are. PNS adds both parts and is fixed where both are: every control has
+    the event, no treated observation has it, or the two groups have nothing in common.
+
+    Linear regression with adjustment variables draws one line through both groups, so its samples still
+    differ. `still` names the quantities whose samples all agree; another one keeps its interval, with the
+    note that it may be too narrow.
+    """
+    empty = {key: [] if count else [text] for key, (count, text) in cases.items()}
+    fixed = {'PN': empty[0, 1] + empty[0, 0], 'PS': empty[1, 1] + empty[1, 0],
+             'PNS': empty[0, 0] or empty[1, 1] or (empty[0, 1] + empty[1, 0] if empty[0, 1] and empty[1, 0] else [])}
+    none, moving = {}, {}
+    for name, missing in fixed.items():
+        if missing and name in spread:
+            (none if name in still else moving).setdefault(' and no '.join(missing), []).append(name)
+            if name in still:
+                del spread[name]
+    doubts = [f"{' and '.join(names)} {'have' if len(names) > 1 else 'has'} no bootstrap interval: there are no {reason}, so the "
+              f"samples cannot show how uncertain {'they are' if len(names) > 1 else 'it is'}."
+              for reason, names in none.items()]
+    doubts += [f"The bootstrap interval{'s' if len(names) > 1 else ''} of {' and '.join(names)} may be too narrow: there are no {reason}."
+               for reason, names in moving.items()]
+    # The cases an interval mostly moves with: for PNS the ones that limit its upper end.
+    narrow = {}
+    for name, few in (('PN', min(cases[0, 1], cases[0, 0])), ('PS', min(cases[1, 1], cases[1, 0])), ('PNS', min(cases[0, 0], cases[1, 1]))):
+        if name in spread and few[0] < FEW_IN_OTHER_GROUP and not any(name in names for names in moving.values()):
+            narrow.setdefault(few, []).append(name)
+    for (count, text), names in narrow.items():
+        doubts.append(f"The bootstrap interval{'s' if len(names) > 1 else ''} of {' and '.join(names)} may be too narrow: "
+                      f"{'they depend' if len(names) > 1 else 'it depends'} on only {count} {text}.")
+    return doubts
 
 
 def _percent(value):
@@ -189,23 +246,22 @@ def probabilities_of_causation(d, counterfactual, text, effect_and_interval=None
     in_subgroups = subgroup_check(d, effect_and_interval, event) if effect_and_interval else None
     contradicted = bool(in_subgroups) and in_subgroups['status'] == 'contradicted'
     single = assumed and fits and not contradicted
-    interval, spread = _intervals(d, counterfactual, single)
+    interval, spread, still = _intervals(d, counterfactual, single)
     doubts = []
     if spread:
         doubts += [f"{name} has no bootstrap interval: only {used} of {interval['requested_replicates']} samples contain such an "
                    'observation and could be used.'
                    for name, used in interval['successful_replicates_by_quantity'].items()
                    if name not in spread and limits[name] is not None]
-    for name, count, cases in (('PN', int(((d.t == 0) & (d.y == 1)).sum()), f'controls with {event}'),
-                               ('PS', int(((d.t == 1) & (d.y == 0)).sum()), f'treated observations without {event}')):
-        if name not in spread:
-            continue
-        if not count:
-            # Every sample then repeats the same share: the interval would have no width, however few rows there are.
-            del spread[name]
-            doubts.append(f'{name} has no bootstrap interval: there are no {cases}, so the samples cannot show how uncertain it is.')
-        elif count < FEW_IN_OTHER_GROUP:
-            doubts.append(f'The bootstrap interval of {name} may be too narrow: it depends on only {count} {cases}.')
+        if spec['method'] == 'logistic_regression':
+            # Its fit stops a hair short of 0 or 100%, so its samples differ in the last digits.
+            still = set(spread)
+        doubts += _doubts(_cases(d, event), spread, still)
+        if not spread:
+            interval = {**_unavailable('Within a group every observation has the same outcome, so the samples cannot show how '
+                                       'uncertain these numbers are.'),
+                        **{name: interval[name] for name in ('requested_replicates', 'successful_replicates',
+                                                             'successful_replicates_by_quantity', 'rejected_replicates')}}
 
     had_event = int(((d.t == 1) & (d.y == 1)).sum())
     no_event = int(((d.t == 0) & (d.y == 0)).sum())
